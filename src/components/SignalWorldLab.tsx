@@ -158,7 +158,6 @@ export default function SignalWorldLab({
 }) {
   const router = useRouter();
 
-  // When opening /lost-signal-demo directly, investigate a real broken route (/products/smart-watcch)
   const resolvedStartTarget = useMemo(() => {
     if (initialTarget === "/lost-signal-demo" && !forced404) {
       return "/products/smart-watcch";
@@ -311,7 +310,9 @@ export default function SignalWorldLab({
           setProbeError(data.error || `Probe returned HTTP ${res.status}`);
         } else {
           const isForced =
-            forced404 && data.isInternal && getPathname(targetToScan) === initialTarget;
+            forced404 &&
+            data.isInternal &&
+            getPathname(targetToScan) === initialTarget;
           fetchedProbe = {
             ...data,
             status: isForced ? 404 : data.status,
@@ -570,7 +571,9 @@ export default function SignalWorldLab({
               liveEdgeStatus ?? 308
             } -> ${activeCandidate.path}.`
           : `Protocol response: ${statusLabel} · Classification: ${classificationLabel} · Latency: ${
-              probe && probe.latencyMs > 0 ? `${probe.latencyMs}ms` : "Not measured"
+              probe && probe.latencyMs > 0
+                ? `${probe.latencyMs}ms`
+                : "Not measured"
             }.`,
       linkHref: approvalStatus === "verified-passed" ? pathname : undefined,
       linkText:
@@ -640,7 +643,6 @@ export default function SignalWorldLab({
     executeAutonomousPipeline(trimmed);
   };
 
-  // Innovation 3: 5-Step Verified Repair Simulator
   const handleRunVerifiedRepairSimulator = async () => {
     if (activeCandidate.isWeakFallback && !allowWeakOverride) {
       return;
@@ -648,7 +650,6 @@ export default function SignalWorldLab({
 
     setApprovalStatus("simulating");
 
-    // Step 1 & 3: Validate Destination HTTP 200 & Latency
     let destStatus = 0;
     let destLatency = 0;
     try {
@@ -665,13 +666,10 @@ export default function SignalWorldLab({
     }
 
     const step1Pass = destStatus === 200;
-    // Step 2: Loop Guard
     const step2Pass =
       pathname !== activeCandidate.path &&
       Boolean(activeCandidate.path.startsWith("/"));
-    // Step 3: Content & Latency
     const step3Pass = step1Pass && destLatency > 0;
-    // Step 4: Patch Synthesis
     const step4Pass = step1Pass && step2Pass;
 
     if (!step1Pass || !step2Pass) {
@@ -680,7 +678,7 @@ export default function SignalWorldLab({
           label: "1. Destination HTTP 200 Check",
           status: step1Pass ? "pass" : "fail",
           detail: step1Pass
-            ? `Returned HTTP 200 OK`
+            ? "Returned HTTP 200 OK"
             : `Destination returned HTTP ${destStatus || "error"} (must be 200)`,
         },
         {
@@ -710,7 +708,6 @@ export default function SignalWorldLab({
       return;
     }
 
-    // Step 5: Activate Edge Rule (if internal) & Execute Post-Repair Live Probe
     let step5Pass = false;
     let postStatus = 0;
 
@@ -731,7 +728,8 @@ export default function SignalWorldLab({
           );
           const verifyJson = await verifyRes.json();
           postStatus = Number(verifyJson.status || 0);
-          step5Pass = postStatus === 308 || postStatus === 301 || postStatus === 307;
+          step5Pass =
+            postStatus === 308 || postStatus === 301 || postStatus === 307;
           setLiveEdgeStatus(postStatus);
 
           if (step5Pass) {
@@ -752,7 +750,6 @@ export default function SignalWorldLab({
         step5Pass = false;
       }
     } else {
-      // For external targets, portable config patch is validated & ready for deployment
       step5Pass = true;
       postStatus = 301;
     }
@@ -909,7 +906,6 @@ location = ${pathname} {
 
   return (
     <div className="mx-auto min-h-screen max-w-6xl space-y-5 px-4 py-5 sm:px-8">
-      {/* Header */}
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E2430] pb-4">
         <div className="flex flex-wrap items-center gap-2.5">
           <button
@@ -941,7 +937,6 @@ location = ${pathname} {
         </button>
       </header>
 
-      {/* Main Split: 3D Globe + Route DNA & Verified Repair Simulator */}
       <div className="grid gap-5 lg:grid-cols-12">
         <div className="space-y-3 lg:col-span-7">
           <SignalGlobe3D
@@ -952,7 +947,6 @@ location = ${pathname} {
             isRecovered={approvalStatus === "verified-passed"}
           />
 
-          {/* Selected Node Evidence Card */}
           <div className="flex flex-col justify-between gap-3 rounded-2xl border border-[#1E2430] bg-[#0E121A] p-4 sm:flex-row sm:items-center">
             <div className="space-y-1">
               <div className="flex flex-wrap items-center gap-2">
@@ -982,7 +976,6 @@ location = ${pathname} {
           </div>
         </div>
 
-        {/* Right Console */}
         <section className="flex flex-col justify-between space-y-4 rounded-2xl border border-[#1E2430] bg-[#0E121A] p-5 lg:col-span-5">
           <div className="space-y-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1119,7 +1112,6 @@ location = ${pathname} {
             </div>
           </div>
 
-          {/* Innovation 3: Verified Repair Simulator Box */}
           <div className="space-y-3 rounded-xl border border-[#1E2430] bg-[#080A0F] p-4">
             <div className="flex flex-wrap items-center justify-between gap-1 font-mono text-xs">
               <span className="text-zinc-400">
@@ -1172,7 +1164,6 @@ location = ${pathname} {
               </div>
             )}
 
-            {/* 5-Check Simulator Checklist */}
             <div className="space-y-1 border-t border-[#1E2430] pt-2.5 font-mono text-[11px]">
               {simulatorChecks.map((chk) => (
                 <div
@@ -1253,7 +1244,6 @@ location = ${pathname} {
         </section>
       </div>
 
-      {/* Bottom Investigation Workspace */}
       <section className="rounded-2xl border border-[#1E2430] bg-[#0E121A] p-4 sm:p-5">
         <div className="flex flex-wrap gap-2 border-b border-[#1E2430] pb-3.5">
           <button
@@ -1323,7 +1313,6 @@ location = ${pathname} {
           </button>
         </div>
 
-        {/* TAB 0: ROUTE DNA & RECOVERY EVIDENCE GRAPH */}
         {activeTab === "evidence" && (
           <div className="mt-5 space-y-5">
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -1365,7 +1354,6 @@ location = ${pathname} {
               })}
             </div>
 
-            {/* Route DNA Candidate Evidence Matrix */}
             <div className="space-y-2.5 border-t border-[#1E2430] pt-4">
               <span className="block font-mono text-xs uppercase tracking-wider text-zinc-400">
                 Route DNA Candidate Ranking &amp; Supporting Evidence
@@ -1415,7 +1403,6 @@ location = ${pathname} {
           </div>
         )}
 
-        {/* TAB 1: GENERATE PORTABLE PATCH + ROOT-CAUSE AUTOPSY */}
         {activeTab === "autopsy" && (
           <div className="mt-5 grid gap-6 lg:grid-cols-12">
             <div className="space-y-4 lg:col-span-6">
@@ -1491,7 +1478,6 @@ location = ${pathname} {
           </div>
         )}
 
-        {/* TAB 2: HISTORICAL RECOVERY DIFF */}
         {activeTab === "timetravel" && (
           <div className="mt-5 space-y-5">
             {!probe?.archive.available && (
@@ -1623,7 +1609,6 @@ location = ${pathname} {
           </div>
         )}
 
-        {/* TAB 3: SITE AUDIT */}
         {activeTab === "scanner" && (
           <div className="mt-5 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-xs text-zinc-400">
@@ -1673,7 +1658,6 @@ location = ${pathname} {
           </div>
         )}
 
-        {/* TAB 4: AUDIT & GOVERNANCE LOG */}
         {activeTab === "audit" && (
           <div className="mt-5 grid gap-6 lg:grid-cols-12">
             <div className="space-y-2.5 lg:col-span-6">
@@ -1705,4 +1689,45 @@ location = ${pathname} {
                   type="text"
                   value={author}
                   onChange={(e) => setAuthor(e.target.value)}
-                  placeholder
+                  placeholder="Engineer"
+                  className="min-h-[44px] w-28 rounded-xl border border-[#1E2430] bg-[#080A0F] px-3 py-2 font-mono text-xs text-white placeholder-zinc-500 focus:outline-none"
+                />
+                <input
+                  type="text"
+                  value={noteMessage}
+                  onChange={(e) => setNoteMessage(e.target.value)}
+                  placeholder="Log redirect verification or note..."
+                  required
+                  className="min-h-[44px] flex-1 rounded-xl border border-[#1E2430] bg-[#080A0F] px-3 py-2 font-mono text-xs text-white placeholder-zinc-500 focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={submittingNote}
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-cyan-400 px-4 py-2 font-mono text-xs font-semibold text-zinc-950"
+                >
+                  <Send className="h-4 w-4" />
+                  Log
+                </button>
+              </form>
+
+              <div className="space-y-2">
+                {notes.map((n) => (
+                  <div
+                    key={n.id}
+                    className="rounded-xl border border-[#1E2430] bg-[#080A0F] px-3.5 py-3 text-xs"
+                  >
+                    <div className="flex items-center justify-between font-mono text-xs text-zinc-400">
+                      <span className="text-cyan-300">@{n.author}</span>
+                      <span>{n.createdAt}</span>
+                    </div>
+                    <p className="mt-1 text-zinc-200">{n.message}</p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
