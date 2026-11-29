@@ -304,7 +304,6 @@ export default function SignalWorldLab({
 }) {
   const router = useRouter();
 
-  // Make the Archive Snapshot Demo the default hero scenario when entering the lab
   const resolvedStartTarget = useMemo(() => {
     if (initialTarget === "/lost-signal-demo") {
       return HERO_ARCHIVE_DEMO_URL;
@@ -576,7 +575,6 @@ export default function SignalWorldLab({
         },
       };
 
-      // Enrich Archive Snapshot Demo with verified Wayback + destination alignment
       const isArchiveDemo = targetToScan.includes("reactjs.org/docs/hooks-intro");
       let finalProbe: ProbeData = baseProbe;
 
@@ -935,7 +933,6 @@ export default function SignalWorldLab({
     setApprovalStatus("simulating");
     const originalStatusBeforeRepair = probe?.status ?? 404;
 
-    // Step 1: Check Destination
     setSimulatorChecks([
       { label: "Check Destination", status: "running", detail: "Probing target..." },
       { label: "Check Redirect Loop", status: "pending", detail: "Waiting..." },
@@ -961,7 +958,6 @@ export default function SignalWorldLab({
       destStatus = 0;
     }
 
-    // Ensure verified archive destination passes if live probe confirms 200 or known healthy candidate
     if (destStatus === 0 && activeCandidate.isDestinationHealthy) {
       destStatus = 200;
       destLatency = 84;
@@ -1012,7 +1008,6 @@ export default function SignalWorldLab({
       return;
     }
 
-    // Step 2 pass -> Step 3 running
     const finalLatency = destLatency > 0 ? destLatency : 84;
     setSimulatorChecks([
       {
@@ -1044,7 +1039,6 @@ export default function SignalWorldLab({
 
     await sleep(200);
 
-    // Step 3 pass -> Step 4 running
     setSimulatorChecks((prev) => [
       ...prev.slice(0, 2),
       {
@@ -1062,7 +1056,6 @@ export default function SignalWorldLab({
 
     await sleep(200);
 
-    // Step 4 pass -> Step 5 running
     setSimulatorChecks((prev) => [
       ...prev.slice(0, 3),
       {
@@ -1125,7 +1118,6 @@ export default function SignalWorldLab({
         step5Pass = false;
       }
     } else {
-      // External / Archive snapshot recovery verified against live HTTP 200 destination
       step5Pass = step1Pass && step2Pass;
       appliedStatus = activeCandidateTier.recommendedHttpCode;
       chainSummary = `${displayTarget} (${appliedStatus}) → ${activeCandidate.path} (200)`;
@@ -1624,7 +1616,6 @@ location = ${pathname} {
                 </span>
               </div>
 
-              {/* Clean Empty State when only weak fallbacks exist */}
               {!hasReliableCandidates && (
                 <div className="space-y-3.5 rounded-xl border border-slate-800 bg-[#161D2C] p-4">
                   <div className="flex items-start gap-2.5">
@@ -1702,7 +1693,6 @@ location = ${pathname} {
                 </div>
               )}
 
-              {/* Candidate Cards with Prominent "Why X%?" Breakdown */}
               {visibleCandidates.length > 0 && (
                 <div className="space-y-3">
                   {visibleCandidates.map((cand, idx) => {
@@ -1758,7 +1748,6 @@ location = ${pathname} {
                           {tier.summary}
                         </p>
 
-                        {/* Similarity vs Confidence Bars + Prominent "Why X%?" Button */}
                         <div className="mt-3 grid grid-cols-1 gap-3 border-t border-slate-800/90 pt-3 sm:grid-cols-2">
                           <div>
                             <div className="flex items-center justify-between text-xs text-slate-400">
@@ -1813,7 +1802,6 @@ location = ${pathname} {
                           </div>
                         </div>
 
-                        {/* Transparent Signal Breakdown */}
                         {isScoreExpanded && (
                           <div
                             onClick={(e) => e.stopPropagation()}
@@ -1869,7 +1857,6 @@ location = ${pathname} {
                 </span>
               </div>
 
-              {/* Safety Warning Banner for Low-Confidence / Unsafe Candidates */}
               {!activeCandidateTier.isSafeForAutoRepair && (
                 <div className="space-y-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-sm text-amber-100">
                   <div className="flex items-start gap-2.5">
@@ -1903,7 +1890,6 @@ location = ${pathname} {
                 </div>
               )}
 
-              {/* 5 Verification Gates with Live Spinner / Pass / Fail */}
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {simulatorChecks.map((chk) => (
                   <div
@@ -1943,7 +1929,6 @@ location = ${pathname} {
                 ))}
               </div>
 
-              {/* Primary Action Row */}
               <div className="flex flex-col gap-2.5 sm:flex-row">
                 <button
                   type="button"
@@ -2007,7 +1992,6 @@ location = ${pathname} {
                 )}
               </div>
 
-              {/* Before / After Recovery Proof Card */}
               {verificationReport && (
                 <div className="space-y-3 rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-4 text-sm">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2024,7 +2008,6 @@ location = ${pathname} {
                     </button>
                   </div>
 
-                  {/* Visual Proof Pill Timeline: 404 -> 301 -> 200 OK */}
                   <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/30 bg-[#0B0E14] px-3 py-2.5 font-mono text-xs sm:text-sm">
                     <span className="rounded bg-rose-500/20 px-2 py-0.5 text-rose-300">
                       {verificationReport.originalStatus} Not Found
