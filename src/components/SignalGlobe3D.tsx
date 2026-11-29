@@ -1,7 +1,7 @@
 "use client";
 
-import React, { useEffect, useRef } from "react";
-import { Compass, RotateCcw } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
+import { Compass, Minus, Plus, RotateCcw } from "lucide-react";
 
 export type NodeKey =
   | "target"
@@ -14,6 +14,7 @@ export interface GlobeNodeInfo {
   id: NodeKey;
   label: string;
   tag: string;
+  description?: string;
   status: "broken" | "recovered" | "archive" | "neutral";
 }
 
@@ -31,36 +32,40 @@ interface ProjectedHit {
 }
 
 const NODE_SPHERE_COORDS: Record<NodeKey, Vec3> = {
-  target: { x: 0.0, y: 0.18, z: 0.98 },
-  parent: { x: -0.68, y: 0.52, z: 0.51 },
-  candidate: { x: 0.72, y: 0.36, z: 0.59 },
-  redirect: { x: 0.42, y: -0.64, z: 0.64 },
-  archive: { x: -0.58, y: -0.48, z: 0.66 },
+  target: { x: -0.22, y: 0.22, z: 0.95 },
+  parent: { x: -0.74, y: 0.48, z: 0.47 },
+  candidate: { x: 0.68, y: 0.34, z: 0.65 },
+  redirect: { x: 0.44, y: -0.62, z: 0.65 },
+  archive: { x: -0.56, y: -0.52, z: 0.64 },
 };
 
-const STATUS_COLORS: Record<
+const STATUS_PALETTE: Record<
   GlobeNodeInfo["status"],
-  { core: string; glow: string; badge: string }
+  { core: string; ring: string; glow: string; pill: string }
 > = {
   broken: {
     core: "#fb7185",
-    glow: "rgba(251, 113, 133, 0.35)",
-    badge: "border-rose-500/40 bg-rose-500/15 text-rose-300",
+    ring: "rgba(251, 113, 133, 0.55)",
+    glow: "rgba(251, 113, 133, 0.28)",
+    pill: "border-rose-500/40 bg-rose-500/15 text-rose-200",
   },
   recovered: {
     core: "#34d399",
-    glow: "rgba(52, 211, 153, 0.35)",
-    badge: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
+    ring: "rgba(52, 211, 153, 0.55)",
+    glow: "rgba(52, 211, 153, 0.28)",
+    pill: "border-emerald-500/40 bg-emerald-500/15 text-emerald-200",
   },
   archive: {
     core: "#fbbf24",
-    glow: "rgba(251, 191, 36, 0.35)",
-    badge: "border-amber-500/40 bg-amber-500/15 text-amber-300",
+    ring: "rgba(251, 191, 36, 0.55)",
+    glow: "rgba(251, 191, 36, 0.28)",
+    pill: "border-amber-500/40 bg-amber-500/15 text-amber-200",
   },
   neutral: {
     core: "#38bdf8",
-    glow: "rgba(56, 189, 248, 0.32)",
-    badge: "border-cyan-500/40 bg-cyan-500/15 text-cyan-200",
+    ring: "rgba(56, 189, 248, 0.45)",
+    glow: "rgba(56, 189, 248, 0.22)",
+    pill: "border-slate-600/60 bg-slate-800/70 text-slate-200",
   },
 };
 
@@ -93,7 +98,7 @@ function buildSphereDots(count: number): Vec3[] {
   return pts;
 }
 
-const SURFACE_DOTS = buildSphereDots(240);
+const SURFACE_DOTS = buildSphereDots(220);
 
 export default function SignalGlobe3D({
   nodes,
@@ -110,13 +115,23 @@ export default function SignalGlobe3D({
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rotationRef = useRef<{ yaw: number; pitch: number }>({
-    yaw: 0.25,
-    pitch: 0.16,
+    yaw: 0.14,
+    pitch: 0.14,
   });
+  const zoomRef = useRef<number>(1.0);
+  const [zoomDisplay, setZoomDisplay] = useState<number>(100);
+  const [hoveredNode, setHoveredNode] = useState<NodeKey | null>(null);
+
   const isDraggingRef = useRef<boolean>(false);
   const lastPointerRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const dragDistanceRef = useRef<number>(0);
   const hitTargetsRef = useRef<ProjectedHit[]>([]);
+
+  const updateZoom = (delta: number) => {
+    const next = Math.max(0.8, Math.min(1.45, zoomRef.current + delta));
+    zoomRef.current = next;
+    setZoomDisplay(Math.round(next * 100));
+  };
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -125,7 +140,7 @@ export default function SignalGlobe3D({
     if (!ctx) return;
 
     let animId = 0;
-    let pulsePhase = 0;
+    let phase = 0;
 
     const resize = () => {
       const parent = canvas.parentElement;
@@ -153,62 +168,74 @@ export default function SignalGlobe3D({
       }
 
       if (!isDraggingRef.current) {
-        rotationRef.current.yaw += investigating ? 0.0085 : 0.0028;
+        rotationRef.current.yaw += investigating ? 0.0075 : 0.002;
       }
-      pulsePhase += 0.04;
+      phase += 0.03;
 
       const { yaw, pitch } = rotationRef.current;
       const cx = width / 2;
-      const cy = height / 2;
-      const radius = Math.min(width, height) * 0.34;
+      const cy = height / 2 - 8;
+      const baseRadius = Math.min(width, height) * 0.34;
+      const radius = baseRadius * zoomRef.current;
 
       ctx.clearRect(0, 0, width, height);
 
-      // Ambient atmospheric glow behind round globe
+      // Subtle ambient atmospheric glow
       const haloGrad = ctx.createRadialGradient(
         cx,
         cy,
-        radius * 0.2,
+        radius * 0.25,
         cx,
         cy,
-        radius * 1.48
+        radius * 1.45
       );
       if (isRecovered) {
-        haloGrad.addColorStop(0, "rgba(16, 185, 129, 0.16)");
-        haloGrad.addColorStop(0.6, "rgba(6, 182, 212, 0.07)");
+        haloGrad.addColorStop(0, "rgba(16, 185, 129, 0.14)");
+        haloGrad.addColorStop(0.65, "rgba(34, 211, 238, 0.05)");
       } else {
-        haloGrad.addColorStop(0, "rgba(34, 211, 238, 0.15)");
-        haloGrad.addColorStop(0.6, "rgba(14, 165, 233, 0.06)");
+        haloGrad.addColorStop(0, "rgba(34, 211, 238, 0.13)");
+        haloGrad.addColorStop(0.65, "rgba(56, 189, 248, 0.04)");
       }
-      haloGrad.addColorStop(1, "rgba(8, 10, 15, 0)");
+      haloGrad.addColorStop(1, "rgba(15, 20, 31, 0)");
       ctx.fillStyle = haloGrad;
       ctx.fillRect(0, 0, width, height);
 
-      // Core shaded round sphere
+      // Refined charcoal sphere body
       const sphereGrad = ctx.createRadialGradient(
         cx - radius * 0.28,
         cy - radius * 0.28,
-        radius * 0.1,
+        radius * 0.08,
         cx,
         cy,
         radius
       );
-      sphereGrad.addColorStop(0, "#131c2e");
-      sphereGrad.addColorStop(0.7, "#0b101b");
-      sphereGrad.addColorStop(1, "#070a11");
+      sphereGrad.addColorStop(0, "#1a2336");
+      sphereGrad.addColorStop(0.72, "#111724");
+      sphereGrad.addColorStop(1, "#0b0f18");
 
       ctx.beginPath();
       ctx.arc(cx, cy, radius, 0, Math.PI * 2);
       ctx.fillStyle = sphereGrad;
       ctx.fill();
-      ctx.lineWidth = 1.25;
+      ctx.lineWidth = 1.4;
       ctx.strokeStyle = isRecovered
-        ? "rgba(52, 211, 153, 0.35)"
-        : "rgba(56, 189, 248, 0.32)";
+        ? "rgba(52, 211, 153, 0.38)"
+        : "rgba(56, 189, 248, 0.3)";
       ctx.stroke();
 
+      // Animated radar sweep ring during active scan
+      if (investigating) {
+        const scanR = radius * (0.45 + ((phase * 0.35) % 0.65));
+        const scanAlpha = Math.max(0, 0.45 - ((phase * 0.35) % 0.65) * 0.65);
+        ctx.beginPath();
+        ctx.arc(cx, cy, scanR, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(34, 211, 238, ${scanAlpha.toFixed(2)})`;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+      }
+
       // Latitude parallels
-      const latitudes = [-0.65, -0.32, 0, 0.32, 0.65];
+      const latitudes = [-0.6, -0.28, 0, 0.28, 0.6];
       for (const lat of latitudes) {
         const ringR = Math.sqrt(Math.max(0, 1 - lat * lat));
         ctx.beginPath();
@@ -237,7 +264,7 @@ export default function SignalGlobe3D({
             ctx.lineTo(sx, sy);
           }
         }
-        ctx.strokeStyle = "rgba(56, 189, 248, 0.12)";
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.12)";
         ctx.lineWidth = 1;
         ctx.stroke();
       }
@@ -271,51 +298,27 @@ export default function SignalGlobe3D({
             ctx.lineTo(sx, sy);
           }
         }
-        ctx.strokeStyle = "rgba(56, 189, 248, 0.11)";
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.11)";
         ctx.lineWidth = 1;
         ctx.stroke();
       }
 
-      // Dotted globe surface grid
+      // Surface grid dots
       for (const dot of SURFACE_DOTS) {
         const rDot = rotatePoint(dot, yaw, pitch);
-        if (rDot.z < -0.15) continue;
-        const alpha = Math.max(0.08, (rDot.z + 0.15) * 0.32);
+        if (rDot.z < -0.1) continue;
+        const alpha = Math.max(0.08, (rDot.z + 0.1) * 0.26);
         ctx.beginPath();
         ctx.arc(
           cx + rDot.x * radius,
           cy - rDot.y * radius,
-          rDot.z > 0 ? 1.35 : 0.95,
+          rDot.z > 0.2 ? 1.3 : 0.9,
           0,
           Math.PI * 2
         );
-        ctx.fillStyle = `rgba(125, 211, 252, ${alpha.toFixed(2)})`;
+        ctx.fillStyle = `rgba(148, 197, 233, ${alpha.toFixed(2)})`;
         ctx.fill();
       }
-
-      // Inclined orbital telemetry ring
-      ctx.beginPath();
-      for (let step = 0; step <= 80; step++) {
-        const a = (step / 80) * Math.PI * 2;
-        const orbitPt = rotatePoint(
-          {
-            x: Math.cos(a) * 1.24,
-            y: Math.sin(a) * 0.26,
-            z: Math.sin(a) * 1.24,
-          },
-          yaw * 0.6,
-          pitch + 0.25
-        );
-        const sx = cx + orbitPt.x * radius;
-        const sy = cy - orbitPt.y * radius;
-        if (step === 0) ctx.moveTo(sx, sy);
-        else ctx.lineTo(sx, sy);
-      }
-      ctx.strokeStyle = isRecovered
-        ? "rgba(52, 211, 153, 0.28)"
-        : "rgba(34, 211, 238, 0.24)";
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
 
       // Project evidence nodes
       const projected = nodes.map((node) => {
@@ -330,37 +333,65 @@ export default function SignalGlobe3D({
       });
 
       const targetProj = projected.find((n) => n.id === "target");
+      const candidateProj = projected.find((n) => n.id === "candidate");
 
-      // Draw curved signal arcs from target to all connected nodes
+      // Draw curved connections from Target to all evidence nodes
       if (targetProj) {
         for (const item of projected) {
           if (item.id === "target") continue;
+          const isPrimaryRecoveryArc = item.id === "candidate";
           const midX = (targetProj.sx + item.sx) / 2;
-          const midY = (targetProj.sy + item.sy) / 2 - radius * 0.22;
-          const isSelectedArc =
-            selectedNode === item.id || selectedNode === "target";
+          const midY =
+            (targetProj.sy + item.sy) / 2 -
+            radius * (isPrimaryRecoveryArc ? 0.28 : 0.18);
 
           ctx.beginPath();
           ctx.moveTo(targetProj.sx, targetProj.sy);
           ctx.quadraticCurveTo(midX, midY, item.sx, item.sy);
-          ctx.strokeStyle = isSelectedArc
-            ? "rgba(34, 211, 238, 0.55)"
-            : "rgba(148, 163, 184, 0.22)";
-          ctx.lineWidth = isSelectedArc ? 1.6 : 1;
-          ctx.stroke();
+
+          if (isPrimaryRecoveryArc) {
+            const candColor = STATUS_PALETTE[item.status].core;
+            ctx.strokeStyle = candColor;
+            ctx.lineWidth = 2.2;
+            ctx.stroke();
+
+            // Animated signal packet traveling along the primary recovery path
+            const t = (phase * 0.35) % 1;
+            const invT = 1 - t;
+            const px =
+              invT * invT * targetProj.sx +
+              2 * invT * t * midX +
+              t * t * item.sx;
+            const py =
+              invT * invT * targetProj.sy +
+              2 * invT * t * midY +
+              t * t * item.sy;
+
+            ctx.beginPath();
+            ctx.arc(px, py, 3.6, 0, Math.PI * 2);
+            ctx.fillStyle = "#ffffff";
+            ctx.fill();
+          } else {
+            ctx.strokeStyle =
+              selectedNode === item.id
+                ? "rgba(56, 189, 248, 0.65)"
+                : "rgba(148, 163, 184, 0.25)";
+            ctx.lineWidth = selectedNode === item.id ? 1.7 : 1.1;
+            ctx.stroke();
+          }
         }
       }
 
       // Depth sort back-to-front
       projected.sort((a, b) => a.rot.z - b.rot.z);
-
       const newHits: ProjectedHit[] = [];
 
       for (const item of projected) {
-        const isFront = item.rot.z >= -0.15;
-        const isSelected = item.id === selectedNode;
-        const palette = STATUS_COLORS[item.status];
-        const nodeRadius = isSelected ? 7.5 : isFront ? 5.5 : 4;
+        const isFront = item.rot.z >= -0.2;
+        const isSelected = item.id === selectedNode || item.id === hoveredNode;
+        const isKeyNode = item.id === "target" || item.id === "candidate";
+        const palette = STATUS_PALETTE[item.status];
+        const nodeRadius = isSelected ? 10 : isKeyNode ? 8.5 : isFront ? 7 : 5.5;
 
         newHits.push({
           id: item.id,
@@ -370,38 +401,77 @@ export default function SignalGlobe3D({
         });
 
         ctx.save();
-        ctx.globalAlpha = isFront ? 1 : 0.35;
+        ctx.globalAlpha = isFront ? 1 : 0.45;
 
-        // Pulse halo on selected node
-        if (isSelected) {
-          const pulseR = nodeRadius + 5 + Math.sin(pulsePhase) * 2.5;
+        // Animated selection / focus ring
+        if (isSelected || isKeyNode) {
+          const pulseR =
+            nodeRadius + (isSelected ? 6 + Math.sin(phase * 1.4) * 2.5 : 4.5);
           ctx.beginPath();
           ctx.arc(item.sx, item.sy, pulseR, 0, Math.PI * 2);
-          ctx.strokeStyle = palette.core;
-          ctx.lineWidth = 1.5;
+          ctx.strokeStyle = palette.ring;
+          ctx.lineWidth = isSelected ? 2 : 1.3;
           ctx.stroke();
         }
 
-        // Outer glow
+        // Glow halo
         ctx.beginPath();
-        ctx.arc(item.sx, item.sy, nodeRadius + 4, 0, Math.PI * 2);
+        ctx.arc(item.sx, item.sy, nodeRadius + 5, 0, Math.PI * 2);
         ctx.fillStyle = palette.glow;
         ctx.fill();
 
-        // Node core
+        // Main node circle
         ctx.beginPath();
         ctx.arc(item.sx, item.sy, nodeRadius, 0, Math.PI * 2);
         ctx.fillStyle = palette.core;
         ctx.fill();
 
-        // Label tag on front hemisphere
+        // Crisp inner core dot for contrast
+        ctx.beginPath();
+        ctx.arc(item.sx, item.sy, nodeRadius * 0.36, 0, Math.PI * 2);
+        ctx.fillStyle = "#0f141f";
+        ctx.fill();
+
+        // Readable pill label on front hemisphere or when selected
         if (isFront || isSelected) {
-          ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
-          ctx.fillStyle = isSelected ? "#ffffff" : "#cbd5e1";
-          ctx.fillText(item.tag, item.sx + 10, item.sy + 4);
+          ctx.font = "600 12px ui-sans-serif, system-ui, -apple-system, sans-serif";
+          const labelText = item.tag;
+          const textMetrics = ctx.measureText(labelText);
+          const padX = 8;
+          const pillW = textMetrics.width + padX * 2;
+          const pillH = 22;
+
+          // Keep pill inside canvas bounds on narrow mobile screens
+          let pillX = item.sx + nodeRadius + 8;
+          if (pillX + pillW > width - 8) {
+            pillX = item.sx - nodeRadius - 8 - pillW;
+          }
+          pillX = Math.max(8, pillX);
+          const pillY = Math.max(
+            8,
+            Math.min(height - pillH - 8, item.sy - pillH / 2)
+          );
+
+          ctx.fillStyle = isSelected
+            ? "rgba(15, 23, 42, 0.94)"
+            : "rgba(15, 20, 31, 0.84)";
+          ctx.beginPath();
+          ctx.roundRect(pillX, pillY, pillW, pillH, 6);
+          ctx.fill();
+          ctx.lineWidth = 1;
+          ctx.strokeStyle = isSelected ? palette.core : "rgba(71, 85, 105, 0.55)";
+          ctx.stroke();
+
+          ctx.fillStyle = isSelected ? "#ffffff" : "#e2e8f0";
+          ctx.fillText(labelText, pillX + padX, pillY + 15);
         }
 
         ctx.restore();
+      }
+
+      // Highlight connection badge when candidate is visible
+      if (candidateProj && targetProj && !investigating) {
+        // Subtle status anchor handled via nodes
       }
 
       hitTargetsRef.current = newHits;
@@ -413,7 +483,25 @@ export default function SignalGlobe3D({
       cancelAnimationFrame(animId);
       observer.disconnect();
     };
-  }, [nodes, selectedNode, investigating, isRecovered]);
+  }, [nodes, selectedNode, hoveredNode, investigating, isRecovered]);
+
+  const findClosestNode = (clientX: number, clientY: number): NodeKey | null => {
+    if (!canvasRef.current) return null;
+    const rect = canvasRef.current.getBoundingClientRect();
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+
+    let closest: ProjectedHit | null = null;
+    let minDist = 32;
+    for (const hit of hitTargetsRef.current) {
+      const dist = Math.hypot(x - hit.x, y - hit.y);
+      if (dist < minDist) {
+        minDist = dist;
+        closest = hit;
+      }
+    }
+    return closest ? closest.id : null;
+  };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     isDraggingRef.current = true;
@@ -423,17 +511,22 @@ export default function SignalGlobe3D({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!isDraggingRef.current) return;
-    const dx = e.clientX - lastPointerRef.current.x;
-    const dy = e.clientY - lastPointerRef.current.y;
-    dragDistanceRef.current += Math.hypot(dx, dy);
-    lastPointerRef.current = { x: e.clientX, y: e.clientY };
+    if (isDraggingRef.current) {
+      const dx = e.clientX - lastPointerRef.current.x;
+      const dy = e.clientY - lastPointerRef.current.y;
+      dragDistanceRef.current += Math.hypot(dx, dy);
+      lastPointerRef.current = { x: e.clientX, y: e.clientY };
 
-    rotationRef.current.yaw += dx * 0.008;
-    rotationRef.current.pitch = Math.max(
-      -1.1,
-      Math.min(1.1, rotationRef.current.pitch + dy * 0.008)
-    );
+      rotationRef.current.yaw += dx * 0.008;
+      rotationRef.current.pitch = Math.max(
+        -1.05,
+        Math.min(1.05, rotationRef.current.pitch + dy * 0.008)
+      );
+      return;
+    }
+
+    const hit = findClosestNode(e.clientX, e.clientY);
+    setHoveredNode(hit);
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -446,71 +539,116 @@ export default function SignalGlobe3D({
       }
     }
 
-    if (dragDistanceRef.current < 6 && canvasRef.current) {
-      const rect = canvasRef.current.getBoundingClientRect();
-      const clickX = e.clientX - rect.left;
-      const clickY = e.clientY - rect.top;
-
-      let closest: ProjectedHit | null = null;
-      let minDist = 28;
-      for (const hit of hitTargetsRef.current) {
-        const dist = Math.hypot(clickX - hit.x, clickY - hit.y);
-        if (dist < minDist) {
-          minDist = dist;
-          closest = hit;
-        }
-      }
-      if (closest) {
-        onSelectNode(closest.id);
+    if (dragDistanceRef.current < 6) {
+      const hit = findClosestNode(e.clientX, e.clientY);
+      if (hit) {
+        onSelectNode(hit);
       }
     }
   };
 
+  const activeInspectNode =
+    nodes.find((n) => n.id === (hoveredNode || selectedNode)) || nodes[0];
+
   return (
-    <div className="overflow-hidden rounded-2xl border border-[#1E2430] bg-[#080A0F]">
-      <div className="flex items-center justify-between border-b border-[#1E2430] px-4 py-2.5 font-mono text-xs">
-        <div className="flex items-center gap-2 text-cyan-300">
-          <Compass className="h-4 w-4" />
-          <span>3D RECOVERY EVIDENCE GLOBE</span>
+    <div className="overflow-hidden rounded-2xl border border-slate-800 bg-[#111622]">
+      {/* Globe Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-4 py-3">
+        <div className="flex items-center gap-2 text-sm font-medium text-slate-200">
+          <Compass className="h-4 w-4 text-cyan-400" />
+          <span>3D Recovery Evidence Globe</span>
         </div>
-        <div className="flex items-center gap-3 text-zinc-400">
-          <span className="hidden sm:inline">Drag to orbit · Tap node</span>
+
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => updateZoom(-0.15)}
+            aria-label="Zoom out"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-700/80 bg-[#161D2C] text-slate-300 transition hover:border-cyan-400/50 hover:text-white"
+          >
+            <Minus className="h-4 w-4" />
+          </button>
+          <span className="min-w-[46px] text-center font-mono text-xs text-slate-400">
+            {zoomDisplay}%
+          </span>
+          <button
+            type="button"
+            onClick={() => updateZoom(0.15)}
+            aria-label="Zoom in"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-700/80 bg-[#161D2C] text-slate-300 transition hover:border-cyan-400/50 hover:text-white"
+          >
+            <Plus className="h-4 w-4" />
+          </button>
           <button
             type="button"
             onClick={() => {
-              rotationRef.current = { yaw: 0.25, pitch: 0.16 };
+              rotationRef.current = { yaw: 0.14, pitch: 0.14 };
+              zoomRef.current = 1.0;
+              setZoomDisplay(100);
             }}
-            className="inline-flex items-center gap-1 rounded border border-[#1E2430] bg-[#0E121A] px-2 py-0.5 text-[11px] text-zinc-300 hover:border-cyan-500/40 hover:text-cyan-200"
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-700/80 bg-[#161D2C] px-2.5 text-xs font-medium text-slate-300 transition hover:border-cyan-400/50 hover:text-white"
           >
-            <RotateCcw className="h-3 w-3" />
-            Reset View
+            <RotateCcw className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Reset</span>
           </button>
         </div>
       </div>
 
-      <div className="relative h-[300px] w-full sm:h-[340px]">
+      {/* Interactive 3D Canvas */}
+      <div
+        onWheel={(e) => {
+          updateZoom(e.deltaY < 0 ? 0.08 : -0.08);
+        }}
+        className="relative h-[320px] w-full bg-[#0D121C] sm:h-[360px]"
+      >
         <canvas
           ref={canvasRef}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
+          onPointerLeave={() => setHoveredNode(null)}
           className="h-full w-full cursor-grab touch-none active:cursor-grabbing"
         />
+
+        {/* On-canvas Active Node Explanation Overlay */}
+        {activeInspectNode && (
+          <div className="pointer-events-none absolute inset-x-3 bottom-3 flex items-center justify-between gap-3 rounded-xl border border-slate-700/80 bg-[#111622]/90 px-3.5 py-2.5 backdrop-blur-sm">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold text-cyan-300">
+                  {activeInspectNode.tag}
+                </span>
+                <span className="truncate font-mono text-xs text-white">
+                  {activeInspectNode.label}
+                </span>
+              </div>
+              {activeInspectNode.description && (
+                <p className="mt-0.5 truncate text-xs text-slate-300">
+                  {activeInspectNode.description}
+                </p>
+              )}
+            </div>
+            <span className="hidden shrink-0 text-xs text-slate-400 sm:inline">
+              Drag to orbit · Tap node
+            </span>
+          </div>
+        )}
       </div>
 
-      <div className="flex flex-wrap gap-1.5 border-t border-[#1E2430] bg-[#0B0F17] px-3 py-2.5">
+      {/* Accessible Node Selector Strip */}
+      <div className="flex flex-wrap gap-2 border-t border-slate-800 bg-[#111622] px-4 py-3">
         {nodes.map((node) => {
           const active = node.id === selectedNode;
-          const style = STATUS_COLORS[node.status];
+          const style = STATUS_PALETTE[node.status];
           return (
             <button
               key={node.id}
               type="button"
               onClick={() => onSelectNode(node.id)}
-              className={`min-h-[34px] rounded-lg border px-2.5 py-1 font-mono text-[11px] transition ${
+              className={`min-h-[38px] rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
                 active
-                  ? "border-cyan-400 bg-cyan-500/20 font-semibold text-white"
-                  : `${style.badge} opacity-85 hover:opacity-100`
+                  ? "border-cyan-400 bg-cyan-400/20 text-white shadow-sm"
+                  : `${style.pill} opacity-90 hover:opacity-100`
               }`}
             >
               {node.tag}
