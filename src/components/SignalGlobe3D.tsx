@@ -15,6 +15,7 @@ export interface GlobeNodeInfo {
   label: string;
   tag: string;
   description?: string;
+  confidence?: number;
   status: "broken" | "recovered" | "archive" | "neutral";
 }
 
@@ -31,8 +32,8 @@ interface ProjectedHit {
   z: number;
 }
 
-const NODE_SPHERE_COORDS: Record<NodeKey, Vec3> = {
-  target: { x: -0.22, y: 0.22, z: 0.95 },
+const BASE_NODE_COORDS: Record<NodeKey, Vec3> = {
+  target: { x: -0.24, y: 0.22, z: 0.94 },
   parent: { x: -0.74, y: 0.48, z: 0.47 },
   candidate: { x: 0.68, y: 0.34, z: 0.65 },
   redirect: { x: 0.44, y: -0.62, z: 0.65 },
@@ -168,26 +169,26 @@ export default function SignalGlobe3D({
       }
 
       if (!isDraggingRef.current) {
-        rotationRef.current.yaw += investigating ? 0.0075 : 0.002;
+        rotationRef.current.yaw += investigating ? 0.0075 : 0.0018;
       }
       phase += 0.03;
 
       const { yaw, pitch } = rotationRef.current;
       const cx = width / 2;
-      const cy = height / 2 - 8;
-      const baseRadius = Math.min(width, height) * 0.34;
+      const cy = height / 2 - 12;
+      const baseRadius = Math.min(width, height) * 0.31;
       const radius = baseRadius * zoomRef.current;
 
       ctx.clearRect(0, 0, width, height);
 
-      // Subtle ambient atmospheric glow
+      // Ambient atmospheric glow
       const haloGrad = ctx.createRadialGradient(
         cx,
         cy,
         radius * 0.25,
         cx,
         cy,
-        radius * 1.45
+        radius * 1.5
       );
       if (isRecovered) {
         haloGrad.addColorStop(0, "rgba(16, 185, 129, 0.14)");
@@ -196,11 +197,21 @@ export default function SignalGlobe3D({
         haloGrad.addColorStop(0, "rgba(34, 211, 238, 0.13)");
         haloGrad.addColorStop(0.65, "rgba(56, 189, 248, 0.04)");
       }
-      haloGrad.addColorStop(1, "rgba(15, 20, 31, 0)");
+      haloGrad.addColorStop(1, "rgba(13, 18, 28, 0)");
       ctx.fillStyle = haloGrad;
       ctx.fillRect(0, 0, width, height);
 
-      // Refined charcoal sphere body
+      // Outer confidence threshold ring (visualizes high vs low confidence orbit)
+      ctx.save();
+      ctx.setLineDash([4, 6]);
+      ctx.beginPath();
+      ctx.arc(cx, cy, radius * 1.28, 0, Math.PI * 2);
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.14)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.restore();
+
+      // Core shaded charcoal globe
       const sphereGrad = ctx.createRadialGradient(
         cx - radius * 0.28,
         cy - radius * 0.28,
@@ -223,10 +234,10 @@ export default function SignalGlobe3D({
         : "rgba(56, 189, 248, 0.3)";
       ctx.stroke();
 
-      // Animated radar sweep ring during active scan
+      // Radar pulse during active scan
       if (investigating) {
-        const scanR = radius * (0.45 + ((phase * 0.35) % 0.65));
-        const scanAlpha = Math.max(0, 0.45 - ((phase * 0.35) % 0.65) * 0.65);
+        const scanR = radius * (0.4 + ((phase * 0.35) % 0.85));
+        const scanAlpha = Math.max(0, 0.45 - ((phase * 0.35) % 0.85) * 0.5);
         ctx.beginPath();
         ctx.arc(cx, cy, scanR, 0, Math.PI * 2);
         ctx.strokeStyle = `rgba(34, 211, 238, ${scanAlpha.toFixed(2)})`;
@@ -303,7 +314,7 @@ export default function SignalGlobe3D({
         ctx.stroke();
       }
 
-      // Surface grid dots
+      // Surface dots
       for (const dot of SURFACE_DOTS) {
         const rDot = rotatePoint(dot, yaw, pitch);
         if (rDot.z < -0.1) continue;
@@ -320,10 +331,27 @@ export default function SignalGlobe3D({
         ctx.fill();
       }
 
-      // Project evidence nodes
+      // Project nodes with confidence-scaled radial distance
       const projected = nodes.map((node) => {
-        const base = NODE_SPHERE_COORDS[node.id] || { x: 0, y: 0, z: 1 };
-        const rot = rotatePoint(base, yaw, pitch);
+        const base = BASE_NODE_COORDS[node.id] || { x: 0, y: 0, z: 1 };
+        let radialMultiplier = 1.0;
+
+        if (node.id === "candidate" && typeof node.confidence === "number") {
+          // High confidence (80-100%) sits right on the globe surface (1.02x);
+          // Low confidence (15-35%) sits far out in the outer orbit ring (1.32x).
+          const clamped = Math.max(10, Math.min(100, node.confidence));
+          radialMultiplier = 1.34 - (clamped / 100) * 0.32;
+        } else if (node.id === "archive" && node.status === "neutral") {
+          radialMultiplier = 1.16;
+        }
+
+        const scaledBase: Vec3 = {
+          x: base.x * radialMultiplier,
+          y: base.y * radialMultiplier,
+          z: base.z * radialMultiplier,
+        };
+
+        const rot = rotatePoint(scaledBase, yaw, pitch);
         return {
           ...node,
           rot,
@@ -333,30 +361,40 @@ export default function SignalGlobe3D({
       });
 
       const targetProj = projected.find((n) => n.id === "target");
-      const candidateProj = projected.find((n) => n.id === "candidate");
 
-      // Draw curved connections from Target to all evidence nodes
+      // Draw curved connections from Target to evidence nodes
       if (targetProj) {
         for (const item of projected) {
           if (item.id === "target") continue;
-          const isPrimaryRecoveryArc = item.id === "candidate";
+          const isCandidateArc = item.id === "candidate";
+          const isLowConfidenceCandidate =
+            isCandidateArc &&
+            typeof item.confidence === "number" &&
+            item.confidence < 52;
+
           const midX = (targetProj.sx + item.sx) / 2;
           const midY =
             (targetProj.sy + item.sy) / 2 -
-            radius * (isPrimaryRecoveryArc ? 0.28 : 0.18);
+            radius * (isCandidateArc ? 0.26 : 0.16);
+
+          ctx.save();
+          if (isLowConfidenceCandidate) {
+            ctx.setLineDash([5, 5]);
+          }
 
           ctx.beginPath();
           ctx.moveTo(targetProj.sx, targetProj.sy);
           ctx.quadraticCurveTo(midX, midY, item.sx, item.sy);
 
-          if (isPrimaryRecoveryArc) {
+          if (isCandidateArc) {
             const candColor = STATUS_PALETTE[item.status].core;
             ctx.strokeStyle = candColor;
-            ctx.lineWidth = 2.2;
+            ctx.lineWidth = isLowConfidenceCandidate ? 1.6 : 2.3;
             ctx.stroke();
 
-            // Animated signal packet traveling along the primary recovery path
-            const t = (phase * 0.35) % 1;
+            // Traveling telemetry pulse
+            const speed = isLowConfidenceCandidate ? 0.18 : 0.38;
+            const t = (phase * speed) % 1;
             const invT = 1 - t;
             const px =
               invT * invT * targetProj.sx +
@@ -368,17 +406,18 @@ export default function SignalGlobe3D({
               t * t * item.sy;
 
             ctx.beginPath();
-            ctx.arc(px, py, 3.6, 0, Math.PI * 2);
-            ctx.fillStyle = "#ffffff";
+            ctx.arc(px, py, isLowConfidenceCandidate ? 2.6 : 3.6, 0, Math.PI * 2);
+            ctx.fillStyle = isLowConfidenceCandidate ? "#fbbf24" : "#ffffff";
             ctx.fill();
           } else {
             ctx.strokeStyle =
               selectedNode === item.id
                 ? "rgba(56, 189, 248, 0.65)"
-                : "rgba(148, 163, 184, 0.25)";
+                : "rgba(148, 163, 184, 0.24)";
             ctx.lineWidth = selectedNode === item.id ? 1.7 : 1.1;
             ctx.stroke();
           }
+          ctx.restore();
         }
       }
 
@@ -387,7 +426,7 @@ export default function SignalGlobe3D({
       const newHits: ProjectedHit[] = [];
 
       for (const item of projected) {
-        const isFront = item.rot.z >= -0.2;
+        const isFront = item.rot.z >= -0.22;
         const isSelected = item.id === selectedNode || item.id === hoveredNode;
         const isKeyNode = item.id === "target" || item.id === "candidate";
         const palette = STATUS_PALETTE[item.status];
@@ -403,7 +442,6 @@ export default function SignalGlobe3D({
         ctx.save();
         ctx.globalAlpha = isFront ? 1 : 0.45;
 
-        // Animated selection / focus ring
         if (isSelected || isKeyNode) {
           const pulseR =
             nodeRadius + (isSelected ? 6 + Math.sin(phase * 1.4) * 2.5 : 4.5);
@@ -414,25 +452,21 @@ export default function SignalGlobe3D({
           ctx.stroke();
         }
 
-        // Glow halo
         ctx.beginPath();
         ctx.arc(item.sx, item.sy, nodeRadius + 5, 0, Math.PI * 2);
         ctx.fillStyle = palette.glow;
         ctx.fill();
 
-        // Main node circle
         ctx.beginPath();
         ctx.arc(item.sx, item.sy, nodeRadius, 0, Math.PI * 2);
         ctx.fillStyle = palette.core;
         ctx.fill();
 
-        // Crisp inner core dot for contrast
         ctx.beginPath();
         ctx.arc(item.sx, item.sy, nodeRadius * 0.36, 0, Math.PI * 2);
         ctx.fillStyle = "#0f141f";
         ctx.fill();
 
-        // Readable pill label on front hemisphere or when selected
         if (isFront || isSelected) {
           ctx.font = "600 12px ui-sans-serif, system-ui, -apple-system, sans-serif";
           const labelText = item.tag;
@@ -441,7 +475,6 @@ export default function SignalGlobe3D({
           const pillW = textMetrics.width + padX * 2;
           const pillH = 22;
 
-          // Keep pill inside canvas bounds on narrow mobile screens
           let pillX = item.sx + nodeRadius + 8;
           if (pillX + pillW > width - 8) {
             pillX = item.sx - nodeRadius - 8 - pillW;
@@ -454,7 +487,7 @@ export default function SignalGlobe3D({
 
           ctx.fillStyle = isSelected
             ? "rgba(15, 23, 42, 0.94)"
-            : "rgba(15, 20, 31, 0.84)";
+            : "rgba(15, 20, 31, 0.86)";
           ctx.beginPath();
           ctx.roundRect(pillX, pillY, pillW, pillH, 6);
           ctx.fill();
@@ -467,11 +500,6 @@ export default function SignalGlobe3D({
         }
 
         ctx.restore();
-      }
-
-      // Highlight connection badge when candidate is visible
-      if (candidateProj && targetProj && !investigating) {
-        // Subtle status anchor handled via nodes
       }
 
       hitTargetsRef.current = newHits;
@@ -552,11 +580,16 @@ export default function SignalGlobe3D({
 
   return (
     <div className="overflow-hidden rounded-2xl border border-slate-800 bg-[#111622]">
-      {/* Globe Toolbar */}
+      {/* Globe Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-4 py-3">
-        <div className="flex items-center gap-2 text-sm font-medium text-slate-200">
-          <Compass className="h-4 w-4 text-cyan-400" />
-          <span>3D Recovery Evidence Globe</span>
+        <div>
+          <div className="flex items-center gap-2 text-sm font-medium text-slate-200">
+            <Compass className="h-4 w-4 text-cyan-400" />
+            <span>3D Recovery Evidence Globe</span>
+          </div>
+          <p className="mt-0.5 text-xs text-slate-400">
+            Closer orbit = higher recovery confidence
+          </p>
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -599,7 +632,7 @@ export default function SignalGlobe3D({
         onWheel={(e) => {
           updateZoom(e.deltaY < 0 ? 0.08 : -0.08);
         }}
-        className="relative h-[320px] w-full bg-[#0D121C] sm:h-[360px]"
+        className="relative h-[330px] w-full bg-[#0D121C] sm:h-[370px]"
       >
         <canvas
           ref={canvasRef}
@@ -610,9 +643,9 @@ export default function SignalGlobe3D({
           className="h-full w-full cursor-grab touch-none active:cursor-grabbing"
         />
 
-        {/* On-canvas Active Node Explanation Overlay */}
+        {/* Selected / Hovered Node Evidence Overlay */}
         {activeInspectNode && (
-          <div className="pointer-events-none absolute inset-x-3 bottom-3 flex items-center justify-between gap-3 rounded-xl border border-slate-700/80 bg-[#111622]/90 px-3.5 py-2.5 backdrop-blur-sm">
+          <div className="pointer-events-none absolute inset-x-3 bottom-3 flex items-center justify-between gap-3 rounded-xl border border-slate-700/80 bg-[#111622]/95 px-3.5 py-2.5 backdrop-blur-sm">
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <span className="text-xs font-semibold text-cyan-300">
@@ -629,13 +662,13 @@ export default function SignalGlobe3D({
               )}
             </div>
             <span className="hidden shrink-0 text-xs text-slate-400 sm:inline">
-              Drag to orbit · Tap node
+              Tap any node
             </span>
           </div>
         )}
       </div>
 
-      {/* Accessible Node Selector Strip */}
+      {/* Node Selector Pills */}
       <div className="flex flex-wrap gap-2 border-t border-slate-800 bg-[#111622] px-4 py-3">
         {nodes.map((node) => {
           const active = node.id === selectedNode;
