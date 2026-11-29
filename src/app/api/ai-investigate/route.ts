@@ -1,51 +1,108 @@
 import { NextRequest, NextResponse } from "next/server";
 
 export interface AiAutopsyResult {
-  source: "groq-llm" | "deterministic-engine";
-  classification: string;
+  engine: "groq-llm" | "deterministic-rules";
+  engineLabel: string;
+  failureCategory:
+    | "Slug Typo / Malformed Path"
+    | "Renamed or Migrated Route"
+    | "Deleted / Unindexed Resource"
+    | "Redirect Chain / Loop"
+    | "Upstream Server Failure"
+    | "Active Endpoint";
   typoAnalysis: string;
   rootCauseHypothesis: string;
+  recommendedRedirectType: "HTTP 301 Permanent" | "HTTP 302 Temporary" | "None";
   recommendedAction: string;
-  confidenceLabel: string;
 }
 
-function buildFallbackAnalysis(
+function runDeterministicRules(
   target: string,
   status: number,
-  bestCandidate: string
+  bestCandidate: string,
+  archiveAvailable: boolean
 ): AiAutopsyResult {
   const lower = target.toLowerCase();
-  const hasRepeated = /(.)\1{2,}/.test(lower);
-  const hasLegacy = /(old|v1|v2|archive|legacy|deprecated|missing|lost)/i.test(
-    lower
-  );
+  const hasDoubleChar = /([a-z])\1{2,}/.test(lower);
+  const hasMigrationToken =
+    /(old|v1|v2|legacy|archive|deprecated|smart-watcch|products)/i.test(lower);
 
-  let classification = `HTTP ${status} Unmapped Endpoint`;
-  let typoAnalysis = "No obvious repeated-character typos detected in path.";
-  let rootCauseHypothesis =
-    "The requested URL slug does not match any active route in the current deployment manifest.";
+  if (status >= 500) {
+    return {
+      engine: "deterministic-rules",
+      engineLabel: "Deterministic Rule Engine (Set GROQ_API_KEY for LLM)",
+      failureCategory: "Upstream Server Failure",
+      typoAnalysis: "URL syntax is valid; failure occurred at origin response.",
+      rootCauseHypothesis: `Origin returned HTTP ${status}, indicating upstream timeout or unhandled server exception rather than a missing slug.`,
+      recommendedRedirectType: "None",
+      recommendedAction:
+        "Inspect origin server logs and retry probe before applying redirect rules.",
+    };
+  }
 
-  if (hasRepeated) {
-    classification = "Probable URL Typo / Malformed Slug";
-    typoAnalysis =
-      "Detected repeated characters in the requested path segment, suggesting manual input error.";
-    rootCauseHypothesis =
-      "User or referring link likely introduced a spelling error in the URL slug.";
-  } else if (hasLegacy) {
-    classification = "Retired or Migrated Resource Path";
-    typoAnalysis =
-      "Path contains lifecycle tokens (e.g. old, archive, missing, v1) rather than random typos.";
-    rootCauseHypothesis =
-      "Resource appears to be a deprecated or test endpoint superseded by a newer active route.";
+  if (status >= 300 && status < 400) {
+    return {
+      engine: "deterministic-rules",
+      engineLabel: "Deterministic Rule Engine (Set GROQ_API_KEY for LLM)",
+      failureCategory: "Redirect Chain / Loop",
+      typoAnalysis: "Target path triggers an HTTP 3xx forwarding directive.",
+      rootCauseHypothesis:
+        "Endpoint already emits a redirect header; verify the destination resolves to HTTP 200 to avoid chained hops.",
+      recommendedRedirectType: "HTTP 301 Permanent",
+      recommendedAction: `Consolidate redirect chain directly to ${bestCandidate}.`,
+    };
+  }
+
+  if (status >= 200 && status < 300) {
+    return {
+      engine: "deterministic-rules",
+      engineLabel: "Deterministic Rule Engine (Set GROQ_API_KEY for LLM)",
+      failureCategory: "Active Endpoint",
+      typoAnalysis: "Path resolved cleanly with HTTP 200 OK.",
+      rootCauseHypothesis:
+        "No broken link anomaly detected during live HTTP inspection.",
+      recommendedRedirectType: "None",
+      recommendedAction: "No recovery action required.",
+    };
+  }
+
+  if (hasDoubleChar) {
+    return {
+      engine: "deterministic-rules",
+      engineLabel: "Deterministic Rule Engine (Set GROQ_API_KEY for LLM)",
+      failureCategory: "Slug Typo / Malformed Path",
+      typoAnalysis:
+        "Detected repeated consecutive characters in URL slug, strongly indicative of a manual typing error.",
+      rootCauseHypothesis: `Visitor or external referrer likely mistyped the path intended for ${bestCandidate}.`,
+      recommendedRedirectType: "HTTP 301 Permanent",
+      recommendedAction: `Approve an HTTP 301 redirect from ${target} to ${bestCandidate}.`,
+    };
+  }
+
+  if (hasMigrationToken || archiveAvailable) {
+    return {
+      engine: "deterministic-rules",
+      engineLabel: "Deterministic Rule Engine (Set GROQ_API_KEY for LLM)",
+      failureCategory: "Renamed or Migrated Route",
+      typoAnalysis:
+        "Slug structure is well-formed without obvious character-duplication typos.",
+      rootCauseHypothesis: archiveAvailable
+        ? "Wayback CDX confirms this URL previously existed online before being retired or moved."
+        : `Path tokens match legacy naming patterns; resource was likely consolidated into ${bestCandidate}.`,
+      recommendedRedirectType: "HTTP 301 Permanent",
+      recommendedAction: `Map legacy path to ${bestCandidate} and preserve historical context from Wayback snapshots.`,
+    };
   }
 
   return {
-    source: "deterministic-engine",
-    classification,
-    typoAnalysis,
-    rootCauseHypothesis,
-    recommendedAction: `Verify destination ${bestCandidate} or inspect Wayback archive snapshots before redirecting.`,
-    confidenceLabel: "Heuristic Analysis (Add GROQ_API_KEY in Vercel for LLM)",
+    engine: "deterministic-rules",
+    engineLabel: "Deterministic Rule Engine (Set GROQ_API_KEY for LLM)",
+    failureCategory: "Deleted / Unindexed Resource",
+    typoAnalysis: "Slug contains standard characters but no matching route manifest entry.",
+    rootCauseHypothesis:
+      "Endpoint has never been indexed in Wayback CDX and does not match active sitemap routes.",
+    recommendedRedirectType: "HTTP 302 Temporary",
+    recommendedAction: `Route traffic to ${bestCandidate} while monitoring incoming referrer logs.`,
   };
 }
 
@@ -60,22 +117,22 @@ export async function POST(request: NextRequest) {
     const apiKey = process.env.GROQ_API_KEY;
     if (!apiKey) {
       return NextResponse.json(
-        buildFallbackAnalysis(target, status, bestCandidate)
+        runDeterministicRules(target, status, bestCandidate, archiveAvailable)
       );
     }
 
-    const prompt = `You are a web forensics analyst investigating a broken URL.
+    const prompt = `You are a Principal Web Recovery & Site Reliability Engineer analyzing a broken URL.
 Target URL: ${target}
 Observed HTTP Status: ${status}
-Best Known Candidate Route: ${bestCandidate}
-Wayback Snapshot Exists: ${archiveAvailable}
+Top Discovered Candidate Route: ${bestCandidate}
+Wayback CDX Snapshot Exists: ${archiveAvailable}
 
-Return ONLY valid JSON with keys:
-- classification (short technical error category)
-- typoAnalysis (1 concise sentence on slug spelling/structure)
-- rootCauseHypothesis (1-2 concise sentences clearly framed as hypothesis, not verified fact)
-- recommendedAction (1 concise sentence)
-- confidenceLabel (e.g. "Groq Llama-3.3 Forensics · Medium-High Confidence")`;
+Return ONLY valid JSON with these exact keys:
+- failureCategory: one of ["Slug Typo / Malformed Path", "Renamed or Migrated Route", "Deleted / Unindexed Resource", "Redirect Chain / Loop", "Upstream Server Failure", "Active Endpoint"]
+- typoAnalysis: 1 concise technical sentence inspecting the URL slug.
+- rootCauseHypothesis: 1-2 concise sentences clearly framed as an evidence-based hypothesis.
+- recommendedRedirectType: one of ["HTTP 301 Permanent", "HTTP 302 Temporary", "None"]
+- recommendedAction: 1 concrete remediation step.`;
 
     const groqRes = await fetch(
       "https://api.groq.com/openai/v1/chat/completions",
@@ -87,8 +144,8 @@ Return ONLY valid JSON with keys:
         },
         body: JSON.stringify({
           model: "llama-3.3-70b-versatile",
-          temperature: 0.2,
-          max_tokens: 260,
+          temperature: 0.15,
+          max_tokens: 280,
           response_format: { type: "json_object" },
           messages: [{ role: "user", content: prompt }],
         }),
@@ -97,33 +154,33 @@ Return ONLY valid JSON with keys:
 
     if (!groqRes.ok) {
       return NextResponse.json(
-        buildFallbackAnalysis(target, status, bestCandidate)
+        runDeterministicRules(target, status, bestCandidate, archiveAvailable)
       );
     }
 
-    const groqData = await groqRes.json();
-    const content = groqData?.choices?.[0]?.message?.content;
-    const parsed = JSON.parse(content || "{}");
+    const data = await groqRes.json();
+    const parsed = JSON.parse(data?.choices?.[0]?.message?.content || "{}");
 
     const result: AiAutopsyResult = {
-      source: "groq-llm",
-      classification:
-        parsed.classification || `HTTP ${status} Resource Anomaly`,
+      engine: "groq-llm",
+      engineLabel: "Groq Llama-3.3 Forensics Engine",
+      failureCategory:
+        parsed.failureCategory || "Deleted / Unindexed Resource",
       typoAnalysis:
-        parsed.typoAnalysis || "Slug structure evaluated against active routes.",
+        parsed.typoAnalysis || "Slug structure evaluated against origin routes.",
       rootCauseHypothesis:
         parsed.rootCauseHypothesis ||
-        "Endpoint is unmapped or retired on the origin server.",
+        "Endpoint returned HTTP 404 and does not match active sitemap routes.",
+      recommendedRedirectType:
+        parsed.recommendedRedirectType || "HTTP 301 Permanent",
       recommendedAction:
-        parsed.recommendedAction || `Route recovery available at ${bestCandidate}.`,
-      confidenceLabel:
-        parsed.confidenceLabel || "Groq AI Forensics · Evidence-Weighted",
+        parsed.recommendedAction || `Redirect traffic to ${bestCandidate}.`,
     };
 
     return NextResponse.json(result);
   } catch {
     return NextResponse.json(
-      buildFallbackAnalysis("/unknown", 404, "/")
+      runDeterministicRules("/unknown", 404, "/", false)
     );
   }
 }
