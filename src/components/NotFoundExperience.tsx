@@ -21,7 +21,7 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import BeaconCanvas from "./BeaconCanvas";
+import * as BeaconModule from "./BeaconCanvas";
 
 interface RouteCandidate {
   path: string;
@@ -116,7 +116,10 @@ function formatWaybackTimestamp(ts: string | null): string {
   return `${year}-${month}-${day}`;
 }
 
-const SafeBeaconCanvas = BeaconCanvas as React.ComponentType<Record<string, unknown>>;
+const beaconExports = BeaconModule as Record<string, unknown>;
+const SafeBeaconCanvas = (beaconExports.BeaconCanvas ||
+  beaconExports.default ||
+  (() => null)) as React.ComponentType<Record<string, unknown>>;
 
 export default function NotFoundExperience() {
   const pathname = usePathname() || "/unknown-route";
@@ -157,7 +160,6 @@ export default function NotFoundExperience() {
     return createClient(url, key);
   }, []);
 
-  // Query Wayback Machine CDX API via /api/wayback
   useEffect(() => {
     let active = true;
     async function checkArchive() {
@@ -199,7 +201,6 @@ export default function NotFoundExperience() {
     };
   }, [investigatedPath]);
 
-  // Load Supabase Guestbook of the Lost
   useEffect(() => {
     if (!supabase) return;
     let active = true;
@@ -211,22 +212,24 @@ export default function NotFoundExperience() {
         .limit(12);
 
       if (!error && data && active && data.length > 0) {
-        const mapped: GuestNote[] = data.map((row: Record<string, unknown>, idx: number) => ({
-          id: String(row.id ?? `db-${idx}`),
-          author: String(
-            row.author || row.name || row.handle || "Lost Traveler"
-          ),
-          message: String(
-            row.message || row.note || row.content || "Signal logged."
-          ),
-          path: String(row.path || row.route || investigatedPath),
-          createdAt: row.created_at
-            ? new Date(String(row.created_at)).toLocaleTimeString([], {
-                hour: "2-digit",
-                minute: "2-digit",
-              })
-            : "Recorded",
-        }));
+        const mapped: GuestNote[] = data.map(
+          (row: Record<string, unknown>, idx: number) => ({
+            id: String(row.id ?? `db-${idx}`),
+            author: String(
+              row.author || row.name || row.handle || "Lost Traveler"
+            ),
+            message: String(
+              row.message || row.note || row.content || "Signal logged."
+            ),
+            path: String(row.path || row.route || investigatedPath),
+            createdAt: row.created_at
+              ? new Date(String(row.created_at)).toLocaleTimeString([], {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                })
+              : "Recorded",
+          })
+        );
         setNotes(mapped);
       }
     }
@@ -382,7 +385,10 @@ export default function NotFoundExperience() {
         <section className="glass-panel flex flex-col justify-between rounded-2xl p-4 lg:col-span-6">
           <div className="mb-3 flex items-center justify-between">
             <div className="flex items-center gap-2 font-mono text-xs text-cyan-300">
-              <Radar className="h-4 w-4 animate-spin" style={{ animationDuration: "8s" }} />
+              <Radar
+                className="h-4 w-4 animate-spin"
+                style={{ animationDuration: "8s" }}
+              />
               LIVE LOST ROUTE RADAR
             </div>
             <span className="font-mono text-xs text-slate-400">
@@ -391,7 +397,11 @@ export default function NotFoundExperience() {
           </div>
 
           <div className="relative min-h-[250px] overflow-hidden rounded-xl border border-cyan-500/20 bg-slate-950">
-            <SafeBeaconCanvas pulseCount={pulses} muted={muted} />
+            <SafeBeaconCanvas
+              pulseCount={pulses}
+              pulses={pulses}
+              muted={muted}
+            />
           </div>
 
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
@@ -659,10 +669,7 @@ export default function NotFoundExperience() {
           )}
         </div>
 
-        <form
-          onSubmit={handleAddNote}
-          className="grid gap-3 sm:grid-cols-12"
-        >
+        <form onSubmit={handleAddNote} className="grid gap-3 sm:grid-cols-12">
           <input
             type="text"
             value={authorInput}
