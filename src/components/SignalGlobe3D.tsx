@@ -105,7 +105,7 @@ function buildSphereDots(count: number): Vec3[] {
   return pts;
 }
 
-const SURFACE_DOTS = buildSphereDots(200);
+const SURFACE_DOTS = buildSphereDots(180);
 
 export default function SignalGlobe3D({
   nodes,
@@ -198,7 +198,6 @@ export default function SignalGlobe3D({
       ctx.fillStyle = haloGrad;
       ctx.fillRect(0, 0, width, height);
 
-      // Outer low-confidence orbit ring
       ctx.save();
       ctx.setLineDash([4, 6]);
       ctx.beginPath();
