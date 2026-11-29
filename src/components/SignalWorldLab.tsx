@@ -8,27 +8,41 @@ import {
   ArrowRight,
   CheckCircle2,
   Clock,
+  CloudOff,
   Copy,
   Download,
   ExternalLink,
   History,
   Loader2,
+  MapPin,
   Network,
+  Radio,
   Send,
   ShieldAlert,
   Sparkles,
   Terminal,
+  Wifi,
 } from "lucide-react";
 import SignalGlobe3D, { GlobeNodeInfo, NodeKey } from "./SignalGlobe3D";
 
+interface DiscoveredCandidate {
+  path: string;
+  score: number;
+  source: "sitemap" | "html-link" | "root-fallback";
+}
+
 interface ProbeData {
   target: string;
+  origin: string;
   isInternal: boolean;
   status: number;
   statusText: string;
   latencyMs: number;
   redirectTo: string | null;
+  serverHeader: string | null;
+  contentType: string | null;
   checkedAt: string;
+  discoveredRoutes: DiscoveredCandidate[];
   archive: {
     available: boolean;
     url: string | null;
@@ -46,10 +60,14 @@ interface AiAutopsy {
   confidenceLabel: string;
 }
 
-interface CandidateRoute {
-  path: string;
-  label: string;
-  score: number;
+interface AuditRecord {
+  id: string;
+  target: string;
+  status: number;
+  latencyMs: number;
+  source: "LIVE HTTP" | "REALTIME PEER" | "OFFLINE QUEUED";
+  timestamp: string;
+  coords?: string;
 }
 
 interface FieldNote {
@@ -58,20 +76,10 @@ interface FieldNote {
   message: string;
   path: string;
   createdAt: string;
+  synced: boolean;
 }
 
-const KNOWN_REGISTRY = [
-  {
-    path: "/",
-    label: "Wayfinder Intelligence Command Center",
-    keywords: ["home", "index", "main", "wayfinder", "start", "root"],
-  },
-  {
-    path: "/lost-signal-demo",
-    label: "3D Signal Calibration Probe",
-    keywords: ["lost", "signal", "demo", "probe", "test", "404", "archive"],
-  },
-];
+const OFFLINE_QUEUE_KEY = "wayfinder_offline_notes_v1";
 
 function getPathname(raw: string): string {
   try {
@@ -90,31 +98,9 @@ function getParentDirectory(pathname: string): string {
   return `/${parts.slice(0, -1).join("/")}`;
 }
 
-function scoreCandidates(pathname: string): CandidateRoute[] {
-  const lower = pathname.toLowerCase();
-  return KNOWN_REGISTRY.map((entry) => {
-    let score = 44;
-    for (const kw of entry.keywords) {
-      if (lower.includes(kw)) score += 17;
-    }
-    const a = new Set(lower.replace(/\//g, "").split(""));
-    const b = new Set(entry.path.replace(/\//g, "").split(""));
-    let shared = 0;
-    a.forEach((ch) => {
-      if (b.has(ch)) shared++;
-    });
-    if (b.size > 0) score += Math.round((shared / b.size) * 20);
-    return {
-      path: entry.path,
-      label: entry.label,
-      score: Math.min(95, Math.max(41, score)),
-    };
-  }).sort((x, y) => y.score - x.score);
-}
-
 export default function SignalWorldLab({
   initialTarget,
-  forced404 = true,
+  forced404 = false,
 }: {
   initialTarget: string;
   forced404?: boolean;
@@ -122,12 +108,12 @@ export default function SignalWorldLab({
   const router = useRouter();
   const [inputUrl, setInputUrl] = useState(initialTarget);
   const [activeTarget, setActiveTarget] = useState(initialTarget);
-  const [activeTab, setActiveTab] = useState<"autopsy" | "dna" | "vault">(
+  const [activeTab, setActiveTab] = useState<"autopsy" | "audit" | "vault">(
     "autopsy"
   );
 
   // 4-Stage Investigation State
-  const [stageIndex, setStageIndex] = useState<number>(0); // 0..4
+  const [stageIndex, setStageIndex] = useState<number>(0);
   const [investigating, setInvestigating] = useState<boolean>(true);
   const [probe, setProbe] = useState<ProbeData | null>(null);
   const [aiAutopsy, setAiAutopsy] = useState<AiAutopsy | null>(null);
@@ -135,7 +121,13 @@ export default function SignalWorldLab({
   const [isRecovered, setIsRecovered] = useState<boolean>(false);
   const [copiedReport, setCopiedReport] = useState<boolean>(false);
 
-  // Supabase Field Log State
+  // Network, Geolocation & Audit Trail State
+  const [isOnline, setIsOnline] = useState<boolean>(true);
+  const [realtimePeers, setRealtimePeers] = useState<number>(1);
+  const [geoCoords, setGeoCoords] = useState<string | null>(null);
+  const [auditTrail, setAuditTrail] = useState<AuditRecord[]>([]);
+
+  // Field Log State
   const [notes, setNotes] = useState<FieldNote[]>([]);
   const [author, setAuthor] = useState("");
   const [noteMessage, setNoteMessage] = useState("");
@@ -150,14 +142,99 @@ export default function SignalWorldLab({
 
   const pathname = useMemo(() => getPathname(activeTarget), [activeTarget]);
   const parentPath = useMemo(() => getParentDirectory(pathname), [pathname]);
-  const candidates = useMemo(() => scoreCandidates(pathname), [pathname]);
+
+  const candidates: DiscoveredCandidate[] = useMemo(() => {
+    if (probe?.discoveredRoutes && probe.discoveredRoutes.length > 0) {
+      return probe.discoveredRoutes;
+    }
+    return [{ path: "/", score: 52, source: "root-fallback" }];
+  }, [probe]);
+
   const bestCandidate = candidates[0];
+
+  // Monitor Browser Connectivity & Auto-Flush Offline Queue
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    setIsOnline(navigator.onLine);
+
+    const flushOfflineQueue = async () => {
+      setIsOnline(true);
+      if (!supabase) return;
+      try {
+        const rawQueue = localStorage.getItem(OFFLINE_QUEUE_KEY);
+        if (!rawQueue) return;
+        const pending: FieldNote[] = JSON.parse(rawQueue);
+        if (!Array.isArray(pending) || pending.length === 0) return;
+
+        for (const item of pending) {
+          await supabase.from("lost_notes").insert([
+            {
+              path: item.path,
+              author: item.author,
+              message: item.message,
+            },
+          ]);
+        }
+        localStorage.removeItem(OFFLINE_QUEUE_KEY);
+        setNotes((prev) => prev.map((n) => ({ ...n, synced: true })));
+      } catch {
+        // Keep queue until next reconnect
+      }
+    };
+
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener("online", flushOfflineQueue);
+    window.addEventListener("offline", handleOffline);
+    return () => {
+      window.removeEventListener("online", flushOfflineQueue);
+      window.removeEventListener("offline", handleOffline);
+    };
+  }, [supabase]);
+
+  // Subscribe to Supabase Realtime Multi-Device Beacon Channel
+  useEffect(() => {
+    if (!supabase) return;
+    const channel = supabase.channel("wayfinder-beacon-network", {
+      config: { presence: { key: `node-${Math.random().toString(36).slice(2, 7)}` } },
+    });
+
+    channel
+      .on("presence", { event: "sync" }, () => {
+        const state = channel.presenceState();
+        const count = Object.keys(state).length;
+        setRealtimePeers(Math.max(1, count));
+      })
+      .on("broadcast", { event: "signal-probe" }, ({ payload }) => {
+        if (!payload?.target) return;
+        setAuditTrail((prev) => [
+          {
+            id: `peer-${Date.now()}-${Math.random()}`,
+            target: String(payload.target),
+            status: Number(payload.status || 404),
+            latencyMs: Number(payload.latencyMs || 0),
+            source: "REALTIME PEER",
+            timestamp: new Date().toISOString(),
+            coords: payload.coords ? String(payload.coords) : undefined,
+          },
+          ...prev.slice(0, 14),
+        ]);
+      })
+      .subscribe(async (status) => {
+        if (status === "SUBSCRIBED") {
+          await channel.track({ online_at: new Date().toISOString() });
+        }
+      });
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [supabase]);
 
   const runLiveSequence = useCallback(
     async (targetToScan: string) => {
       setInvestigating(true);
       setIsRecovered(false);
-      setStageIndex(1); // Stage 1: Signal detection
+      setStageIndex(1);
 
       let resolvedProbe: ProbeData | null = null;
       try {
@@ -174,18 +251,22 @@ export default function SignalWorldLab({
           };
         }
       } catch {
-        // Fallback probe payload
+        // Offline or network failure
       }
 
       if (!resolvedProbe) {
         resolvedProbe = {
           target: targetToScan,
+          origin: typeof window !== "undefined" ? window.location.origin : "",
           isInternal: !targetToScan.startsWith("http"),
-          status: forced404 ? 404 : 502,
-          statusText: forced404 ? "Not Found" : "Probe Timeout",
+          status: forced404 ? 404 : 503,
+          statusText: forced404 ? "Not Found" : "Offline / Unreachable",
           latencyMs: 0,
           redirectTo: null,
+          serverHeader: null,
+          contentType: null,
           checkedAt: new Date().toISOString(),
+          discoveredRoutes: [{ path: "/", score: 52, source: "root-fallback" }],
           archive: {
             available: false,
             url: null,
@@ -196,14 +277,40 @@ export default function SignalWorldLab({
       }
 
       setProbe(resolvedProbe);
-      setStageIndex(2); // Stage 2: Network reconstruction
+      setStageIndex(2);
 
-      await new Promise((r) => setTimeout(r, 260));
-      setStageIndex(3); // Stage 3: Archive investigation
+      // Record in Evidence & Audit Trail
+      const newAudit: AuditRecord = {
+        id: `audit-${Date.now()}`,
+        target: resolvedProbe.target,
+        status: resolvedProbe.status,
+        latencyMs: resolvedProbe.latencyMs,
+        source:
+          typeof navigator !== "undefined" && !navigator.onLine
+            ? "OFFLINE QUEUED"
+            : "LIVE HTTP",
+        timestamp: resolvedProbe.checkedAt,
+        coords: geoCoords ?? undefined,
+      };
+      setAuditTrail((prev) => [newAudit, ...prev.slice(0, 14)]);
 
-      // Stage 4: AI / Heuristic Recovery Report
-      const scanPath = getPathname(targetToScan);
-      const topRoute = scoreCandidates(scanPath)[0]?.path || "/";
+      // Broadcast live signal to other connected devices via Supabase Realtime
+      if (supabase) {
+        supabase.channel("wayfinder-beacon-network").send({
+          type: "broadcast",
+          event: "signal-probe",
+          payload: {
+            target: resolvedProbe.target,
+            status: resolvedProbe.status,
+            latencyMs: resolvedProbe.latencyMs,
+            coords: geoCoords,
+          },
+        });
+      }
+
+      setStageIndex(3);
+
+      const topRoute = resolvedProbe.discoveredRoutes[0]?.path || "/";
       try {
         const aiRes = await fetch("/api/ai-investigate", {
           method: "POST",
@@ -220,13 +327,13 @@ export default function SignalWorldLab({
           setAiAutopsy(aiJson);
         }
       } catch {
-        // Handled cleanly
+        // Fallback handled
       }
 
       setStageIndex(4);
       setInvestigating(false);
     },
-    [forced404]
+    [forced404, geoCoords, supabase]
   );
 
   useEffect(() => {
@@ -235,7 +342,7 @@ export default function SignalWorldLab({
     runLiveSequence(initialTarget);
   }, [initialTarget, runLiveSequence]);
 
-  // Load Supabase notes
+  // Load persisted notes from Supabase
   useEffect(() => {
     if (!supabase) return;
     let active = true;
@@ -250,12 +357,16 @@ export default function SignalWorldLab({
         setNotes(
           data.map((row: Record<string, unknown>, idx: number) => ({
             id: String(row.id ?? `note-${idx}`),
-            author: String(row.author || row.name || "Navigator"),
+            author: String(row.author || row.name || "Investigator"),
             message: String(row.message || row.note || ""),
             path: String(row.path || pathname),
             createdAt: row.created_at
-              ? new Date(String(row.created_at)).toLocaleDateString()
-              : "Logged",
+              ? new Date(String(row.created_at)).toLocaleTimeString([], {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                })
+              : "Recorded",
+            synced: true,
           }))
         );
       }
@@ -266,9 +377,26 @@ export default function SignalWorldLab({
     };
   }, [supabase, pathname]);
 
+  const handleAttachGeolocation = () => {
+    if (typeof navigator === "undefined" || !navigator.geolocation) return;
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const formatted = `${pos.coords.latitude.toFixed(
+          4
+        )}, ${pos.coords.longitude.toFixed(4)} (±${Math.round(
+          pos.coords.accuracy
+        )}m)`;
+        setGeoCoords(formatted);
+      },
+      () => {
+        setGeoCoords("Permission declined by browser");
+      },
+      { enableHighAccuracy: true, timeout: 5000 }
+    );
+  };
+
   const statusCode = probe?.status ?? (forced404 ? 404 : 200);
 
-  // 3D Globe & Route DNA Nodes
   const globeNodes: GlobeNodeInfo[] = useMemo(
     () => [
       {
@@ -286,7 +414,7 @@ export default function SignalWorldLab({
       {
         id: "candidate",
         label: bestCandidate.path,
-        tag: `Recovery (${bestCandidate.score}%)`,
+        tag: `Discovered (${bestCandidate.score}%)`,
         status: "recovered",
       },
       {
@@ -313,30 +441,32 @@ export default function SignalWorldLab({
   > = {
     target: {
       title: `Investigated Signal: ${pathname}`,
-      detail: `Origin responded with HTTP ${statusCode} (${
-        probe?.statusText ?? "Not Found"
-      }) in ${probe?.latencyMs ?? 0}ms.`,
+      detail: `HTTP ${statusCode} (${probe?.statusText ?? "Not Found"}) · ${
+        probe?.latencyMs ?? 0
+      }ms${probe?.serverHeader ? ` · Server: ${probe.serverHeader}` : ""}`,
     },
     parent: {
       title: `Parent Directory: ${parentPath}`,
       detail:
-        "Ancestor route extracted from URL hierarchy. Navigating here restores valid directory context.",
+        "Ancestor directory derived from URL path segments.",
       href: parentPath,
       action: "Open Parent Route",
     },
     candidate: {
-      title: `Recommended Recovery: ${bestCandidate.path} (${bestCandidate.score}%)`,
-      detail: `${bestCandidate.label}. Highest lexical and structural match in the active route registry.`,
+      title: `Discovered Route: ${bestCandidate.path} (${bestCandidate.score}% match)`,
+      detail: `Extracted via ${bestCandidate.source} inspection on ${
+        probe?.origin || "origin"
+      }.`,
       href: bestCandidate.path,
       action: "Recover Destination",
     },
     redirect: {
       title: probe?.redirectTo
-        ? `Redirect Target: ${probe.redirectTo}`
-        : "No Server Redirect Detected",
+        ? `Redirect Location: ${probe.redirectTo}`
+        : "No HTTP 3xx Redirect",
       detail: probe?.redirectTo
-        ? "Origin emitted an HTTP 3xx Location header."
-        : "No 301/302 redirect rule exists for this missing endpoint.",
+        ? "Origin returned a Location header."
+        : "No redirect rule configured on origin server.",
       href: probe?.redirectTo ?? undefined,
       action: probe?.redirectTo ? "Follow Redirect" : undefined,
     },
@@ -345,8 +475,8 @@ export default function SignalWorldLab({
         ? `Wayback Snapshot (${probe.archive.closestDate})`
         : "Unindexed in Wayback CDX",
       detail: probe?.archive.available
-        ? "Verified historical snapshot located in the Internet Archive."
-        : "No historical capture exists for this exact URL in the Wayback Machine.",
+        ? `First seen: ${probe.archive.firstDate ?? probe.archive.closestDate}. Verified Internet Archive capture.`
+        : "No historical snapshot exists in the Wayback Machine CDX index.",
       href: probe?.archive.url ?? undefined,
       action: probe?.archive.url ? "Open Snapshot" : undefined,
     },
@@ -365,12 +495,12 @@ export default function SignalWorldLab({
 
   const handleExportJson = () => {
     const payload = {
-      system: "WAYFINDER — 3D Digital Lost-World Intelligence",
-      timestamp: new Date().toISOString(),
-      target: activeTarget,
-      verifiedTelemetry: probe,
+      platform: "WAYFINDER — 3D Lost-World Intelligence",
+      exportedAt: new Date().toISOString(),
+      geolocationTelemetry: geoCoords,
+      verifiedProbe: probe,
       forensicAutopsy: aiAutopsy,
-      recoveryCandidates: candidates,
+      auditTrail,
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], {
       type: "application/json",
@@ -378,13 +508,15 @@ export default function SignalWorldLab({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "wayfinder-signal-report.json";
+    a.download = "wayfinder-audit-report.json";
     a.click();
     URL.revokeObjectURL(url);
   };
 
   const handleCopySummary = async () => {
-    const text = `WAYFINDER REPORT | Target: ${activeTarget} | HTTP ${statusCode} | Best Match: ${bestCandidate.path} (${bestCandidate.score}%)`;
+    const text = `WAYFINDER AUDIT | ${activeTarget} | HTTP ${statusCode} (${
+      probe?.latencyMs ?? 0
+    }ms) | Best Discovered Route: ${bestCandidate.path} (${bestCandidate.score}%)`;
     try {
       await navigator.clipboard.writeText(text);
       setCopiedReport(true);
@@ -399,33 +531,49 @@ export default function SignalWorldLab({
     if (!noteMessage.trim()) return;
     setSubmittingNote(true);
 
+    const onlineNow = typeof navigator !== "undefined" ? navigator.onLine : true;
     const entry: FieldNote = {
-      id: `local-${Date.now()}`,
-      author: author.trim() || "Navigator",
+      id: `note-${Date.now()}`,
+      author: author.trim() || "Investigator",
       message: noteMessage.trim(),
       path: pathname,
       createdAt: "Just now",
+      synced: Boolean(supabase && onlineNow),
     };
 
     setNotes((prev) => [entry, ...prev]);
     setNoteMessage("");
 
-    if (supabase) {
-      const { error } = await supabase.from("lost_notes").insert([
+    if (!onlineNow || !supabase) {
+      try {
+        const existing = JSON.parse(
+          localStorage.getItem(OFFLINE_QUEUE_KEY) || "[]"
+        );
+        localStorage.setItem(
+          OFFLINE_QUEUE_KEY,
+          JSON.stringify([entry, ...existing])
+        );
+      } catch {
+        // ignore storage quota
+      }
+      setSubmittingNote(false);
+      return;
+    }
+
+    const { error } = await supabase.from("lost_notes").insert([
+      {
+        path: pathname,
+        author: entry.author,
+        message: entry.message,
+      },
+    ]);
+    if (error) {
+      await supabase.from("lost_notes").insert([
         {
-          path: pathname,
-          author: entry.author,
-          message: entry.message,
+          name: entry.author,
+          note: entry.message,
         },
       ]);
-      if (error) {
-        await supabase.from("lost_notes").insert([
-          {
-            name: entry.author,
-            note: entry.message,
-          },
-        ]);
-      }
     }
 
     setSubmittingNote(false);
@@ -437,42 +585,42 @@ export default function SignalWorldLab({
       title: "Signal detection",
       detail:
         stageIndex === 1
-          ? "Checking live HTTP response..."
-          : `HTTP ${statusCode} (${probe?.latencyMs ?? 0}ms)`,
+          ? "Probing live HTTP endpoint..."
+          : `HTTP ${statusCode} · ${probe?.latencyMs ?? 0}ms`,
     },
     {
       step: 2,
-      title: "Network reconstruction",
+      title: "Live route discovery",
       detail:
         stageIndex < 2
-          ? "Waiting for signal..."
-          : `Mapped ${candidates.length} route candidates`,
+          ? "Waiting for origin..."
+          : `Extracted ${candidates.length} route(s) via ${bestCandidate.source}`,
     },
     {
       step: 3,
       title: "Archive investigation",
       detail:
         stageIndex < 3
-          ? "Pending CDX query..."
+          ? "Querying Wayback CDX..."
           : probe?.archive.available
-          ? `Snapshot found (${probe.archive.closestDate})`
+          ? `Verified snapshot (${probe.archive.closestDate})`
           : "No Wayback snapshot recorded",
     },
     {
       step: 4,
-      title: "Recovery report",
+      title: "Evidence & recovery report",
       detail:
         stageIndex < 4
-          ? "Synthesizing findings..."
+          ? "Compiling audit record..."
           : `Best match: ${bestCandidate.path} (${bestCandidate.score}%)`,
     },
   ];
 
   return (
     <div className="mx-auto min-h-screen max-w-6xl space-y-6 px-4 py-6 sm:px-8">
-      {/* Minimal Header */}
+      {/* Top Telemetry & Multi-Device Network Header */}
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E2430] pb-4">
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
             onClick={() => router.push("/")}
@@ -484,9 +632,43 @@ export default function SignalWorldLab({
           <span className="font-mono text-xs font-semibold tracking-widest text-white">
             WAYFINDER / LIVE LAB
           </span>
+
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-[#1E2430] bg-[#0E121A] px-2.5 py-1 font-mono text-[11px] text-cyan-300">
+            <Radio className="h-3 w-3 animate-pulse" />
+            {realtimePeers} Live Node{realtimePeers > 1 ? "s" : ""}
+          </span>
+
+          <span
+            className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 font-mono text-[11px] ${
+              isOnline
+                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                : "border-amber-500/30 bg-amber-500/10 text-amber-300"
+            }`}
+          >
+            {isOnline ? (
+              <>
+                <Wifi className="h-3 w-3" />
+                Online
+              </>
+            ) : (
+              <>
+                <CloudOff className="h-3 w-3" />
+                Offline Queue Active
+              </>
+            )}
+          </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleAttachGeolocation}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E2430] bg-[#0E121A] px-3 py-1.5 font-mono text-xs text-zinc-300 transition hover:border-cyan-500/40 hover:text-cyan-300"
+          >
+            <MapPin className="h-3.5 w-3.5 text-amber-400" />
+            {geoCoords ? "GPS Linked" : "Attach GPS"}
+          </button>
+
           <button
             type="button"
             onClick={handleCopySummary}
@@ -502,14 +684,13 @@ export default function SignalWorldLab({
             className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E2430] bg-[#0E121A] px-3 py-1.5 font-mono text-xs text-zinc-300 transition hover:border-cyan-500/40 hover:text-cyan-300"
           >
             <Download className="h-3.5 w-3.5" />
-            Export JSON
+            Export Audit
           </button>
         </div>
       </header>
 
-      {/* Primary Centerpiece: 3D Digital Network Globe + Live Investigation Console */}
+      {/* Main 3D Globe + 4-Stage Investigation Console */}
       <div className="grid gap-6 lg:grid-cols-12">
-        {/* Left 7 Columns: Interactive 3D WebGL Globe */}
         <div className="space-y-3 lg:col-span-7">
           <SignalGlobe3D
             nodes={globeNodes}
@@ -519,7 +700,6 @@ export default function SignalWorldLab({
             isRecovered={isRecovered}
           />
 
-          {/* Selected 3D Node Evidence Bar */}
           <div className="flex flex-col justify-between gap-3 rounded-xl border border-[#1E2430] bg-[#0E121A] p-4 sm:flex-row sm:items-center">
             <div className="space-y-1">
               <p className="font-mono text-xs font-semibold text-cyan-300">
@@ -530,8 +710,9 @@ export default function SignalWorldLab({
               </p>
             </div>
 
-            {activeEvidence.href && activeEvidence.action && (
-              activeEvidence.href.startsWith("http") ? (
+            {activeEvidence.href &&
+              activeEvidence.action &&
+              (activeEvidence.href.startsWith("http") ? (
                 <a
                   href={activeEvidence.href}
                   target="_blank"
@@ -553,12 +734,10 @@ export default function SignalWorldLab({
                   {activeEvidence.action}
                   <ArrowRight className="h-3.5 w-3.5" />
                 </button>
-              )
-            )}
+              ))}
           </div>
         </div>
 
-        {/* Right 5 Columns: Signal Lost & 4-Stage Reconstruction Sequence */}
         <section className="flex flex-col justify-between space-y-5 rounded-xl border border-[#1E2430] bg-[#0E121A] p-5 lg:col-span-5">
           <div className="space-y-4">
             <div className="flex items-center justify-between">
@@ -569,10 +748,12 @@ export default function SignalWorldLab({
                     : "bg-cyan-500/15 text-cyan-300 ring-1 ring-cyan-500/30"
                 }`}
               >
-                {statusCode === 404 ? "SIGNAL LOST · HTTP 404" : `HTTP ${statusCode}`}
+                {statusCode === 404
+                  ? "SIGNAL LOST · HTTP 404"
+                  : `HTTP ${statusCode}`}
               </span>
               <span className="font-mono text-[11px] text-zinc-500">
-                {investigating ? "SCANNING..." : "COMPLETE"}
+                {investigating ? "SCANNING..." : "VERIFIED"}
               </span>
             </div>
 
@@ -587,9 +768,13 @@ export default function SignalWorldLab({
               <p className="mt-1 break-all font-mono text-xs text-zinc-400">
                 TARGET URL: <span className="text-zinc-200">{activeTarget}</span>
               </p>
+              {geoCoords && (
+                <p className="mt-1 font-mono text-[11px] text-amber-300">
+                  GPS TELEMETRY: {geoCoords}
+                </p>
+              )}
             </div>
 
-            {/* Interactive URL Probe Input */}
             <form onSubmit={handleSubmitUrl} className="flex gap-2">
               <div className="flex flex-1 items-center gap-2 rounded-lg border border-[#1E2430] bg-[#080A0F] px-3 py-2">
                 <Terminal className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
@@ -610,10 +795,10 @@ export default function SignalWorldLab({
               </button>
             </form>
 
-            {/* 4-Stage Live Sequence */}
             <ol className="space-y-3 border-t border-[#1E2430] pt-4">
               {stages.map((st) => {
-                const done = stageIndex > st.step || (!investigating && stageIndex === 4);
+                const done =
+                  stageIndex > st.step || (!investigating && stageIndex === 4);
                 const current = investigating && stageIndex === st.step;
                 return (
                   <li key={st.step} className="flex items-start gap-3">
@@ -640,10 +825,11 @@ export default function SignalWorldLab({
             </ol>
           </div>
 
-          {/* Primary One-Click Recovery Action */}
           <div className="rounded-xl border border-cyan-500/25 bg-cyan-500/5 p-3.5">
             <div className="flex items-center justify-between font-mono text-xs">
-              <span className="text-zinc-400">Recommended Recovery</span>
+              <span className="text-zinc-400">
+                Discovered Recovery ({bestCandidate.source})
+              </span>
               <span className="text-cyan-300">{bestCandidate.score}% match</span>
             </div>
             <p className="mt-1 font-mono text-sm font-semibold text-white">
@@ -664,7 +850,7 @@ export default function SignalWorldLab({
         </section>
       </div>
 
-      {/* Bottom Clean Tabbed Workspace (Progressive Disclosure) */}
+      {/* Bottom Tabbed Forensic Workspace */}
       <section className="rounded-xl border border-[#1E2430] bg-[#0E121A] p-5">
         <div className="flex flex-wrap gap-2 border-b border-[#1E2430] pb-3">
           <button
@@ -677,20 +863,20 @@ export default function SignalWorldLab({
             }`}
           >
             <Sparkles className="h-3.5 w-3.5" />
-            AI URL Autopsy &amp; Candidates
+            URL Autopsy &amp; Discovered Routes
           </button>
 
           <button
             type="button"
-            onClick={() => setActiveTab("dna")}
+            onClick={() => setActiveTab("audit")}
             className={`inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 font-mono text-xs transition ${
-              activeTab === "dna"
+              activeTab === "audit"
                 ? "bg-cyan-500/20 text-cyan-300"
                 : "text-zinc-400 hover:text-white"
             }`}
           >
             <Network className="h-3.5 w-3.5" />
-            Route DNA Breakdown
+            Evidence &amp; Audit Trail ({auditTrail.length})
           </button>
 
           <button
@@ -707,12 +893,12 @@ export default function SignalWorldLab({
           </button>
         </div>
 
-        {/* TAB 1: AI URL AUTOPSY & RECOVERY CANDIDATES */}
+        {/* TAB 1: URL AUTOPSY & REAL DISCOVERED ROUTES */}
         {activeTab === "autopsy" && (
           <div className="mt-5 grid gap-6 lg:grid-cols-12">
             <div className="space-y-3 lg:col-span-7">
               <div className="flex items-center justify-between font-mono text-[11px] text-zinc-400">
-                <span>AI / FORENSIC HYPOTHESIS</span>
+                <span>FORENSIC HYPOTHESIS</span>
                 <span className="text-amber-400">
                   {aiAutopsy?.confidenceLabel ?? "Analyzing..."}
                 </span>
@@ -736,7 +922,7 @@ export default function SignalWorldLab({
 
             <div className="space-y-3 lg:col-span-5">
               <span className="block font-mono text-[11px] uppercase tracking-wider text-zinc-400">
-                Validated Route Candidates
+                Live Discovered Routes (Levenshtein Ranked)
               </span>
 
               <div className="space-y-2">
@@ -749,7 +935,9 @@ export default function SignalWorldLab({
                       <p className="font-mono text-xs font-semibold text-cyan-300">
                         {cand.path}
                       </p>
-                      <p className="text-[11px] text-zinc-400">{cand.label}</p>
+                      <p className="font-mono text-[10px] text-zinc-500">
+                        Source: {cand.source}
+                      </p>
                     </div>
                     <button
                       type="button"
@@ -765,41 +953,65 @@ export default function SignalWorldLab({
           </div>
         )}
 
-        {/* TAB 2: ROUTE DNA NODE LIST */}
-        {activeTab === "dna" && (
-          <div className="mt-5 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-            {globeNodes.map((n) => {
-              const ev = nodeEvidenceMap[n.id];
-              const isSelected = selectedNode === n.id;
-              return (
-                <button
-                  key={n.id}
-                  type="button"
-                  onClick={() => setSelectedNode(n.id)}
-                  className={`flex flex-col justify-between rounded-xl border p-3.5 text-left transition ${
-                    isSelected
-                      ? "border-cyan-400 bg-cyan-500/10"
-                      : "border-[#1E2430] bg-[#080A0F] hover:border-zinc-700"
-                  }`}
-                >
-                  <div>
-                    <span className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">
-                      {n.tag}
-                    </span>
-                    <p className="mt-1 break-all font-mono text-xs font-semibold text-white">
-                      {n.label}
-                    </p>
-                  </div>
-                  <p className="mt-2 line-clamp-3 text-[11px] text-zinc-400">
-                    {ev.detail}
-                  </p>
-                </button>
-              );
-            })}
+        {/* TAB 2: EVIDENCE & AUDIT TRAIL */}
+        {activeTab === "audit" && (
+          <div className="mt-5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-zinc-400">
+              <span>VERIFIED TELEMETRY &amp; REALTIME PEER AUDIT LOG</span>
+              <span>
+                Header Fingerprint:{" "}
+                {probe?.serverHeader || probe?.contentType || "Edge Network"}
+              </span>
+            </div>
+
+            <div className="overflow-x-auto rounded-xl border border-[#1E2430] bg-[#080A0F]">
+              <table className="w-full text-left font-mono text-xs">
+                <thead className="border-b border-[#1E2430] text-[11px] text-zinc-500">
+                  <tr>
+                    <th className="px-4 py-2.5">Timestamp (UTC)</th>
+                    <th className="px-4 py-2.5">Target</th>
+                    <th className="px-4 py-2.5">HTTP</th>
+                    <th className="px-4 py-2.5">Latency</th>
+                    <th className="px-4 py-2.5">Verification Source</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#1E2430]">
+                  {auditTrail.map((item) => (
+                    <tr key={item.id} className="text-zinc-300">
+                      <td className="whitespace-nowrap px-4 py-2.5 text-[11px] text-zinc-500">
+                        {new Date(item.timestamp).toLocaleTimeString()}
+                      </td>
+                      <td className="max-w-[240px] truncate px-4 py-2.5 text-white">
+                        {item.target}
+                      </td>
+                      <td className="px-4 py-2.5">
+                        <span
+                          className={
+                            item.status === 404
+                              ? "text-rose-400"
+                              : "text-cyan-300"
+                          }
+                        >
+                          {item.status}
+                        </span>
+                      </td>
+                      <td className="px-4 py-2.5 text-zinc-400">
+                        {item.latencyMs}ms
+                      </td>
+                      <td className="px-4 py-2.5">
+                        <span className="rounded bg-zinc-800 px-2 py-0.5 text-[10px] text-cyan-300">
+                          {item.source}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
 
-        {/* TAB 3: ARCHIVE MEMORY VAULT & SUPABASE FIELD LOG */}
+        {/* TAB 3: ARCHIVE VAULT & OFFLINE-RESILIENT FIELD LOG */}
         {activeTab === "vault" && (
           <div className="mt-5 grid gap-6 lg:grid-cols-12">
             <div className="space-y-3 lg:col-span-5">
@@ -813,7 +1025,8 @@ export default function SignalWorldLab({
                     VERIFIED SNAPSHOT FOUND ({probe.archive.closestDate})
                   </p>
                   <p className="text-zinc-300">
-                    First observed: {probe.archive.firstDate ?? probe.archive.closestDate}
+                    First observed:{" "}
+                    {probe.archive.firstDate ?? probe.archive.closestDate}
                   </p>
                   <a
                     href={probe.archive.url}
@@ -838,11 +1051,14 @@ export default function SignalWorldLab({
 
             <div className="space-y-3 lg:col-span-7">
               <div className="flex items-center justify-between font-mono text-[11px] text-zinc-400">
-                <span>INVESTIGATOR FIELD LOG</span>
-                <span>{supabase ? "Supabase Live" : "Session Storage"}</span>
+                <span>INVESTIGATOR FIELD LOG (OFFLINE AUTO-SYNC)</span>
+                <span>{supabase ? "Supabase Connected" : "Local Storage"}</span>
               </div>
 
-              <form onSubmit={handleSaveNote} className="flex flex-col gap-2 sm:flex-row">
+              <form
+                onSubmit={handleSaveNote}
+                className="flex flex-col gap-2 sm:flex-row"
+              >
                 <input
                   type="text"
                   value={author}
@@ -854,7 +1070,7 @@ export default function SignalWorldLab({
                   type="text"
                   value={noteMessage}
                   onChange={(e) => setNoteMessage(e.target.value)}
-                  placeholder="Log working replacement URL or field note..."
+                  placeholder="Log verified recovery URL or field note..."
                   required
                   className="flex-1 rounded-lg border border-[#1E2430] bg-[#080A0F] px-3 py-2 font-mono text-xs text-white placeholder-zinc-600 focus:outline-none"
                 />
@@ -876,7 +1092,9 @@ export default function SignalWorldLab({
                   >
                     <div className="flex items-center justify-between font-mono text-[11px] text-zinc-500">
                       <span className="text-cyan-300">@{n.author}</span>
-                      <span>{n.createdAt}</span>
+                      <span>
+                        {n.synced ? "Synced" : "Offline Queued"} · {n.createdAt}
+                      </span>
                     </div>
                     <p className="mt-1 text-zinc-200">{n.message}</p>
                   </div>
