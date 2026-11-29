@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useRef } from "react";
-import * as THREE from "three";
+import { Compass, RotateCcw } from "lucide-react";
 
 export type NodeKey =
   | "target"
@@ -17,298 +17,506 @@ export interface GlobeNodeInfo {
   status: "broken" | "recovered" | "archive" | "neutral";
 }
 
-interface SignalGlobe3DProps {
-  nodes: GlobeNodeInfo[];
-  selectedNode: NodeKey;
-  onSelectNode: (id: NodeKey) => void;
-  investigating: boolean;
-  isRecovered: boolean;
+interface Vec3 {
+  x: number;
+  y: number;
+  z: number;
 }
 
-const NODE_POSITIONS: Record<NodeKey, [number, number, number]> = {
-  target: [0, 0.35, 1.55],
-  parent: [-1.35, 0.75, 0.55],
-  candidate: [1.38, 0.52, 0.65],
-  redirect: [1.05, -0.95, 0.72],
-  archive: [-1.12, -0.82, 0.78],
+interface ProjectedHit {
+  id: NodeKey;
+  x: number;
+  y: number;
+  z: number;
+}
+
+const NODE_SPHERE_COORDS: Record<NodeKey, Vec3> = {
+  target: { x: 0.0, y: 0.18, z: 0.98 },
+  parent: { x: -0.68, y: 0.52, z: 0.51 },
+  candidate: { x: 0.72, y: 0.36, z: 0.59 },
+  redirect: { x: 0.42, y: -0.64, z: 0.64 },
+  archive: { x: -0.58, y: -0.48, z: 0.66 },
 };
 
-function getNodeColor(status: GlobeNodeInfo["status"]): number {
-  switch (status) {
-    case "broken":
-      return 0xf43f5e;
-    case "recovered":
-      return 0x22d3ee;
-    case "archive":
-      return 0xf59e0b;
-    default:
-      return 0x64748b;
-  }
+const STATUS_COLORS: Record<
+  GlobeNodeInfo["status"],
+  { core: string; glow: string; badge: string }
+> = {
+  broken: {
+    core: "#fb7185",
+    glow: "rgba(251, 113, 133, 0.35)",
+    badge: "border-rose-500/40 bg-rose-500/15 text-rose-300",
+  },
+  recovered: {
+    core: "#34d399",
+    glow: "rgba(52, 211, 153, 0.35)",
+    badge: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
+  },
+  archive: {
+    core: "#fbbf24",
+    glow: "rgba(251, 191, 36, 0.35)",
+    badge: "border-amber-500/40 bg-amber-500/15 text-amber-300",
+  },
+  neutral: {
+    core: "#38bdf8",
+    glow: "rgba(56, 189, 248, 0.32)",
+    badge: "border-cyan-500/40 bg-cyan-500/15 text-cyan-200",
+  },
+};
+
+function rotatePoint(p: Vec3, yaw: number, pitch: number): Vec3 {
+  const cosY = Math.cos(yaw);
+  const sinY = Math.sin(yaw);
+  const x1 = p.x * cosY - p.z * sinY;
+  const z1 = p.x * sinY + p.z * cosY;
+
+  const cosP = Math.cos(pitch);
+  const sinP = Math.sin(pitch);
+  const y2 = p.y * cosP - z1 * sinP;
+  const z2 = p.y * sinP + z1 * cosP;
+
+  return { x: x1, y: y2, z: z2 };
 }
+
+function buildSphereDots(count: number): Vec3[] {
+  const pts: Vec3[] = [];
+  const goldenRatio = (1 + Math.sqrt(5)) / 2;
+  for (let i = 0; i < count; i++) {
+    const theta = (2 * Math.PI * i) / goldenRatio;
+    const phi = Math.acos(1 - (2 * (i + 0.5)) / count);
+    pts.push({
+      x: Math.cos(theta) * Math.sin(phi),
+      y: Math.cos(phi),
+      z: Math.sin(theta) * Math.sin(phi),
+    });
+  }
+  return pts;
+}
+
+const SURFACE_DOTS = buildSphereDots(240);
 
 export default function SignalGlobe3D({
   nodes,
   selectedNode,
   onSelectNode,
   investigating,
-  isRecovered,
-}: SignalGlobe3DProps) {
-  const mountRef = useRef<HTMLDivElement | null>(null);
-  const selectedRef = useRef<NodeKey>(selectedNode);
-  const onSelectRef = useRef(onSelectNode);
+  isRecovered = false,
+}: {
+  nodes: GlobeNodeInfo[];
+  selectedNode: NodeKey;
+  onSelectNode: (id: NodeKey) => void;
+  investigating: boolean;
+  isRecovered?: boolean;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rotationRef = useRef<{ yaw: number; pitch: number }>({
+    yaw: 0.25,
+    pitch: 0.16,
+  });
+  const isDraggingRef = useRef<boolean>(false);
+  const lastPointerRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const dragDistanceRef = useRef<number>(0);
+  const hitTargetsRef = useRef<ProjectedHit[]>([]);
 
   useEffect(() => {
-    selectedRef.current = selectedNode;
-  }, [selectedNode]);
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
 
-  useEffect(() => {
-    onSelectRef.current = onSelectNode;
-  }, [onSelectNode]);
+    let animId = 0;
+    let pulsePhase = 0;
 
-  useEffect(() => {
-    const container = mountRef.current;
-    if (!container) return;
+    const resize = () => {
+      const parent = canvas.parentElement;
+      if (!parent) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const width = parent.clientWidth;
+      const height = parent.clientHeight;
+      canvas.width = Math.floor(width * dpr);
+      canvas.height = Math.floor(height * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    };
 
-    const width = container.clientWidth || 600;
-    const height = container.clientHeight || 360;
+    resize();
+    const observer = new ResizeObserver(resize);
+    if (canvas.parentElement) {
+      observer.observe(canvas.parentElement);
+    }
 
-    const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(42, width / height, 0.1, 100);
-    camera.position.set(0, 0.2, 4.4);
-
-    const renderer = new THREE.WebGLRenderer({
-      antialias: true,
-      alpha: true,
-      powerPreference: "high-performance",
-    });
-    renderer.setSize(width, height);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    container.innerHTML = "";
-    container.appendChild(renderer.domElement);
-
-    const worldGroup = new THREE.Group();
-    scene.add(worldGroup);
-
-    // Core Wireframe Globe
-    const sphereGeo = new THREE.SphereGeometry(1.42, 28, 28);
-    const wireMat = new THREE.MeshBasicMaterial({
-      color: isRecovered ? 0x10b981 : 0x22d3ee,
-      wireframe: true,
-      transparent: true,
-      opacity: 0.16,
-    });
-    const globeMesh = new THREE.Mesh(sphereGeo, wireMat);
-    worldGroup.add(globeMesh);
-
-    // Inner Dark Core
-    const coreGeo = new THREE.SphereGeometry(1.38, 24, 24);
-    const coreMat = new THREE.MeshBasicMaterial({
-      color: 0x070a10,
-      transparent: true,
-      opacity: 0.88,
-    });
-    worldGroup.add(new THREE.Mesh(coreGeo, coreMat));
-
-    // Orbital Telemetry Ring
-    const ringGeo = new THREE.RingGeometry(1.85, 1.88, 64);
-    const ringMat = new THREE.MeshBasicMaterial({
-      color: 0x22d3ee,
-      side: THREE.DoubleSide,
-      transparent: true,
-      opacity: 0.25,
-    });
-    const ringMesh = new THREE.Mesh(ringGeo, ringMat);
-    ringMesh.rotation.x = Math.PI / 2.6;
-    ringMesh.rotation.y = 0.25;
-    worldGroup.add(ringMesh);
-
-    // Build Interactive Nodes & Arcs from Target
-    const nodeMeshes: THREE.Mesh[] = [];
-    const hitTargets: THREE.Mesh[] = [];
-    const targetVec = new THREE.Vector3(...NODE_POSITIONS.target);
-
-    nodes.forEach((n) => {
-      const pos = new THREE.Vector3(...NODE_POSITIONS[n.id]);
-      const colorHex = getNodeColor(n.status);
-
-      const sphere = new THREE.Mesh(
-        new THREE.SphereGeometry(n.id === "target" ? 0.13 : 0.105, 20, 20),
-        new THREE.MeshBasicMaterial({ color: colorHex })
-      );
-      sphere.position.copy(pos);
-      sphere.userData = { nodeId: n.id };
-      worldGroup.add(sphere);
-      nodeMeshes.push(sphere);
-
-      // Larger invisible hit sphere for effortless mobile tapping
-      const hitMesh = new THREE.Mesh(
-        new THREE.SphereGeometry(0.28, 12, 12),
-        new THREE.MeshBasicMaterial({ visible: false })
-      );
-      hitMesh.position.copy(pos);
-      hitMesh.userData = { nodeId: n.id };
-      worldGroup.add(hitMesh);
-      hitTargets.push(hitMesh);
-
-      if (n.id !== "target") {
-        const mid = targetVec
-          .clone()
-          .add(pos)
-          .multiplyScalar(0.5)
-          .normalize()
-          .multiplyScalar(1.82);
-        const curve = new THREE.QuadraticBezierCurve3(targetVec, mid, pos);
-        const points = curve.getPoints(28);
-        const lineGeo = new THREE.BufferGeometry().setFromPoints(points);
-        const lineMat = new THREE.LineBasicMaterial({
-          color: colorHex,
-          transparent: true,
-          opacity: 0.55,
-        });
-        worldGroup.add(new THREE.Line(lineGeo, lineMat));
+    const render = () => {
+      const width = canvas.clientWidth;
+      const height = canvas.clientHeight;
+      if (width === 0 || height === 0) {
+        animId = requestAnimationFrame(render);
+        return;
       }
-    });
 
-    // Pointer / Touch Orbit + Tap Raycasting
-    let isDragging = false;
-    let pointerDownPos = { x: 0, y: 0 };
-    let prevPointer = { x: 0, y: 0 };
-    let autoRotate = true;
-    const raycaster = new THREE.Raycaster();
-    const pointerNdc = new THREE.Vector2();
+      if (!isDraggingRef.current) {
+        rotationRef.current.yaw += investigating ? 0.0085 : 0.0028;
+      }
+      pulsePhase += 0.04;
 
-    const handlePointerDown = (e: PointerEvent) => {
-      isDragging = true;
-      autoRotate = false;
-      pointerDownPos = { x: e.clientX, y: e.clientY };
-      prevPointer = { x: e.clientX, y: e.clientY };
-    };
+      const { yaw, pitch } = rotationRef.current;
+      const cx = width / 2;
+      const cy = height / 2;
+      const radius = Math.min(width, height) * 0.34;
 
-    const handlePointerMove = (e: PointerEvent) => {
-      if (!isDragging) return;
-      const dx = e.clientX - prevPointer.x;
-      const dy = e.clientY - prevPointer.y;
-      worldGroup.rotation.y += dx * 0.008;
-      worldGroup.rotation.x = Math.max(
-        -0.9,
-        Math.min(0.9, worldGroup.rotation.x + dy * 0.006)
+      ctx.clearRect(0, 0, width, height);
+
+      // Ambient atmospheric glow behind round globe
+      const haloGrad = ctx.createRadialGradient(
+        cx,
+        cy,
+        radius * 0.2,
+        cx,
+        cy,
+        radius * 1.48
       );
-      prevPointer = { x: e.clientX, y: e.clientY };
-    };
+      if (isRecovered) {
+        haloGrad.addColorStop(0, "rgba(16, 185, 129, 0.16)");
+        haloGrad.addColorStop(0.6, "rgba(6, 182, 212, 0.07)");
+      } else {
+        haloGrad.addColorStop(0, "rgba(34, 211, 238, 0.15)");
+        haloGrad.addColorStop(0.6, "rgba(14, 165, 233, 0.06)");
+      }
+      haloGrad.addColorStop(1, "rgba(8, 10, 15, 0)");
+      ctx.fillStyle = haloGrad;
+      ctx.fillRect(0, 0, width, height);
 
-    const handlePointerUp = (e: PointerEvent) => {
-      isDragging = false;
-      const moved = Math.hypot(
-        e.clientX - pointerDownPos.x,
-        e.clientY - pointerDownPos.y
+      // Core shaded round sphere
+      const sphereGrad = ctx.createRadialGradient(
+        cx - radius * 0.28,
+        cy - radius * 0.28,
+        radius * 0.1,
+        cx,
+        cy,
+        radius
       );
-      if (moved < 8) {
-        const rect = renderer.domElement.getBoundingClientRect();
-        pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-        pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-        raycaster.setFromCamera(pointerNdc, camera);
-        const intersects = raycaster.intersectObjects(hitTargets, false);
-        if (intersects.length > 0) {
-          const hitId = intersects[0].object.userData?.nodeId as NodeKey;
-          if (hitId) {
-            onSelectRef.current(hitId);
+      sphereGrad.addColorStop(0, "#131c2e");
+      sphereGrad.addColorStop(0.7, "#0b101b");
+      sphereGrad.addColorStop(1, "#070a11");
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+      ctx.fillStyle = sphereGrad;
+      ctx.fill();
+      ctx.lineWidth = 1.25;
+      ctx.strokeStyle = isRecovered
+        ? "rgba(52, 211, 153, 0.35)"
+        : "rgba(56, 189, 248, 0.32)";
+      ctx.stroke();
+
+      // Latitude parallels
+      const latitudes = [-0.65, -0.32, 0, 0.32, 0.65];
+      for (const lat of latitudes) {
+        const ringR = Math.sqrt(Math.max(0, 1 - lat * lat));
+        ctx.beginPath();
+        let started = false;
+        for (let step = 0; step <= 64; step++) {
+          const lon = (step / 64) * Math.PI * 2;
+          const rotated = rotatePoint(
+            {
+              x: Math.cos(lon) * ringR,
+              y: lat,
+              z: Math.sin(lon) * ringR,
+            },
+            yaw,
+            pitch
+          );
+          if (rotated.z < -0.05) {
+            started = false;
+            continue;
+          }
+          const sx = cx + rotated.x * radius;
+          const sy = cy - rotated.y * radius;
+          if (!started) {
+            ctx.moveTo(sx, sy);
+            started = true;
+          } else {
+            ctx.lineTo(sx, sy);
           }
         }
-      }
-    };
-
-    const handleWheel = (e: WheelEvent) => {
-      e.preventDefault();
-      camera.position.z = Math.max(
-        2.8,
-        Math.min(6.2, camera.position.z + e.deltaY * 0.003)
-      );
-    };
-
-    const domEl = renderer.domElement;
-    domEl.style.touchAction = "none";
-    domEl.addEventListener("pointerdown", handlePointerDown);
-    domEl.addEventListener("pointermove", handlePointerMove);
-    domEl.addEventListener("pointerup", handlePointerUp);
-    domEl.addEventListener("wheel", handleWheel, { passive: false });
-
-    const handleResize = () => {
-      if (!container) return;
-      const w = container.clientWidth || 600;
-      const h = container.clientHeight || 360;
-      camera.aspect = w / h;
-      camera.updateProjectionMatrix();
-      renderer.setSize(w, h);
-    };
-    window.addEventListener("resize", handleResize);
-
-    let frameId = 0;
-    const clock = new THREE.Clock();
-
-    const animate = () => {
-      frameId = requestAnimationFrame(animate);
-      const elapsed = clock.getElapsedTime();
-
-      if (autoRotate) {
-        worldGroup.rotation.y += investigating ? 0.012 : 0.0032;
+        ctx.strokeStyle = "rgba(56, 189, 248, 0.12)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
       }
 
-      nodeMeshes.forEach((mesh) => {
-        const id = mesh.userData.nodeId as NodeKey;
-        const isSel = id === selectedRef.current;
-        const pulse = isSel ? 1.35 + Math.sin(elapsed * 5) * 0.15 : 1.0;
-        mesh.scale.setScalar(pulse);
+      // Longitude meridians
+      for (let m = 0; m < 6; m++) {
+        const lonOffset = (m / 6) * Math.PI;
+        ctx.beginPath();
+        let started = false;
+        for (let step = 0; step <= 64; step++) {
+          const angle = (step / 64) * Math.PI * 2;
+          const rotated = rotatePoint(
+            {
+              x: Math.cos(angle) * Math.cos(lonOffset),
+              y: Math.sin(angle),
+              z: Math.cos(angle) * Math.sin(lonOffset),
+            },
+            yaw,
+            pitch
+          );
+          if (rotated.z < -0.05) {
+            started = false;
+            continue;
+          }
+          const sx = cx + rotated.x * radius;
+          const sy = cy - rotated.y * radius;
+          if (!started) {
+            ctx.moveTo(sx, sy);
+            started = true;
+          } else {
+            ctx.lineTo(sx, sy);
+          }
+        }
+        ctx.strokeStyle = "rgba(56, 189, 248, 0.11)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+
+      // Dotted globe surface grid
+      for (const dot of SURFACE_DOTS) {
+        const rDot = rotatePoint(dot, yaw, pitch);
+        if (rDot.z < -0.15) continue;
+        const alpha = Math.max(0.08, (rDot.z + 0.15) * 0.32);
+        ctx.beginPath();
+        ctx.arc(
+          cx + rDot.x * radius,
+          cy - rDot.y * radius,
+          rDot.z > 0 ? 1.35 : 0.95,
+          0,
+          Math.PI * 2
+        );
+        ctx.fillStyle = `rgba(125, 211, 252, ${alpha.toFixed(2)})`;
+        ctx.fill();
+      }
+
+      // Inclined orbital telemetry ring
+      ctx.beginPath();
+      for (let step = 0; step <= 80; step++) {
+        const a = (step / 80) * Math.PI * 2;
+        const orbitPt = rotatePoint(
+          {
+            x: Math.cos(a) * 1.24,
+            y: Math.sin(a) * 0.26,
+            z: Math.sin(a) * 1.24,
+          },
+          yaw * 0.6,
+          pitch + 0.25
+        );
+        const sx = cx + orbitPt.x * radius;
+        const sy = cy - orbitPt.y * radius;
+        if (step === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      ctx.strokeStyle = isRecovered
+        ? "rgba(52, 211, 153, 0.28)"
+        : "rgba(34, 211, 238, 0.24)";
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      // Project evidence nodes
+      const projected = nodes.map((node) => {
+        const base = NODE_SPHERE_COORDS[node.id] || { x: 0, y: 0, z: 1 };
+        const rot = rotatePoint(base, yaw, pitch);
+        return {
+          ...node,
+          rot,
+          sx: cx + rot.x * radius,
+          sy: cy - rot.y * radius,
+        };
       });
 
-      renderer.render(scene, camera);
-    };
-    animate();
+      const targetProj = projected.find((n) => n.id === "target");
 
-    return () => {
-      cancelAnimationFrame(frameId);
-      window.removeEventListener("resize", handleResize);
-      domEl.removeEventListener("pointerdown", handlePointerDown);
-      domEl.removeEventListener("pointermove", handlePointerMove);
-      domEl.removeEventListener("pointerup", handlePointerUp);
-      domEl.removeEventListener("wheel", handleWheel);
-      renderer.dispose();
+      // Draw curved signal arcs from target to all connected nodes
+      if (targetProj) {
+        for (const item of projected) {
+          if (item.id === "target") continue;
+          const midX = (targetProj.sx + item.sx) / 2;
+          const midY = (targetProj.sy + item.sy) / 2 - radius * 0.22;
+          const isSelectedArc =
+            selectedNode === item.id || selectedNode === "target";
+
+          ctx.beginPath();
+          ctx.moveTo(targetProj.sx, targetProj.sy);
+          ctx.quadraticCurveTo(midX, midY, item.sx, item.sy);
+          ctx.strokeStyle = isSelectedArc
+            ? "rgba(34, 211, 238, 0.55)"
+            : "rgba(148, 163, 184, 0.22)";
+          ctx.lineWidth = isSelectedArc ? 1.6 : 1;
+          ctx.stroke();
+        }
+      }
+
+      // Depth sort back-to-front
+      projected.sort((a, b) => a.rot.z - b.rot.z);
+
+      const newHits: ProjectedHit[] = [];
+
+      for (const item of projected) {
+        const isFront = item.rot.z >= -0.15;
+        const isSelected = item.id === selectedNode;
+        const palette = STATUS_COLORS[item.status];
+        const nodeRadius = isSelected ? 7.5 : isFront ? 5.5 : 4;
+
+        newHits.push({
+          id: item.id,
+          x: item.sx,
+          y: item.sy,
+          z: item.rot.z,
+        });
+
+        ctx.save();
+        ctx.globalAlpha = isFront ? 1 : 0.35;
+
+        // Pulse halo on selected node
+        if (isSelected) {
+          const pulseR = nodeRadius + 5 + Math.sin(pulsePhase) * 2.5;
+          ctx.beginPath();
+          ctx.arc(item.sx, item.sy, pulseR, 0, Math.PI * 2);
+          ctx.strokeStyle = palette.core;
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+
+        // Outer glow
+        ctx.beginPath();
+        ctx.arc(item.sx, item.sy, nodeRadius + 4, 0, Math.PI * 2);
+        ctx.fillStyle = palette.glow;
+        ctx.fill();
+
+        // Node core
+        ctx.beginPath();
+        ctx.arc(item.sx, item.sy, nodeRadius, 0, Math.PI * 2);
+        ctx.fillStyle = palette.core;
+        ctx.fill();
+
+        // Label tag on front hemisphere
+        if (isFront || isSelected) {
+          ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+          ctx.fillStyle = isSelected ? "#ffffff" : "#cbd5e1";
+          ctx.fillText(item.tag, item.sx + 10, item.sy + 4);
+        }
+
+        ctx.restore();
+      }
+
+      hitTargetsRef.current = newHits;
+      animId = requestAnimationFrame(render);
     };
-  }, [nodes, investigating, isRecovered]);
+
+    animId = requestAnimationFrame(render);
+    return () => {
+      cancelAnimationFrame(animId);
+      observer.disconnect();
+    };
+  }, [nodes, selectedNode, investigating, isRecovered]);
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    isDraggingRef.current = true;
+    dragDistanceRef.current = 0;
+    lastPointerRef.current = { x: e.clientX, y: e.clientY };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!isDraggingRef.current) return;
+    const dx = e.clientX - lastPointerRef.current.x;
+    const dy = e.clientY - lastPointerRef.current.y;
+    dragDistanceRef.current += Math.hypot(dx, dy);
+    lastPointerRef.current = { x: e.clientX, y: e.clientY };
+
+    rotationRef.current.yaw += dx * 0.008;
+    rotationRef.current.pitch = Math.max(
+      -1.1,
+      Math.min(1.1, rotationRef.current.pitch + dy * 0.008)
+    );
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (isDraggingRef.current) {
+      isDraggingRef.current = false;
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+    }
+
+    if (dragDistanceRef.current < 6 && canvasRef.current) {
+      const rect = canvasRef.current.getBoundingClientRect();
+      const clickX = e.clientX - rect.left;
+      const clickY = e.clientY - rect.top;
+
+      let closest: ProjectedHit | null = null;
+      let minDist = 28;
+      for (const hit of hitTargetsRef.current) {
+        const dist = Math.hypot(clickX - hit.x, clickY - hit.y);
+        if (dist < minDist) {
+          minDist = dist;
+          closest = hit;
+        }
+      }
+      if (closest) {
+        onSelectNode(closest.id);
+      }
+    }
+  };
 
   return (
-    <div className="relative overflow-hidden rounded-2xl border border-[#1E2430] bg-[#080B10]">
-      <div className="pointer-events-none absolute left-4 top-3.5 z-10 flex items-center gap-2 font-mono text-xs text-zinc-400">
-        <span className="h-2 w-2 rounded-full bg-cyan-400" />
-        <span>3D RECOVERY EVIDENCE GLOBE</span>
+    <div className="overflow-hidden rounded-2xl border border-[#1E2430] bg-[#080A0F]">
+      <div className="flex items-center justify-between border-b border-[#1E2430] px-4 py-2.5 font-mono text-xs">
+        <div className="flex items-center gap-2 text-cyan-300">
+          <Compass className="h-4 w-4" />
+          <span>3D RECOVERY EVIDENCE GLOBE</span>
+        </div>
+        <div className="flex items-center gap-3 text-zinc-400">
+          <span className="hidden sm:inline">Drag to orbit · Tap node</span>
+          <button
+            type="button"
+            onClick={() => {
+              rotationRef.current = { yaw: 0.25, pitch: 0.16 };
+            }}
+            className="inline-flex items-center gap-1 rounded border border-[#1E2430] bg-[#0E121A] px-2 py-0.5 text-[11px] text-zinc-300 hover:border-cyan-500/40 hover:text-cyan-200"
+          >
+            <RotateCcw className="h-3 w-3" />
+            Reset View
+          </button>
+        </div>
       </div>
 
-      <div ref={mountRef} className="h-[340px] w-full sm:h-[400px]" />
+      <div className="relative h-[300px] w-full sm:h-[340px]">
+        <canvas
+          ref={canvasRef}
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          className="h-full w-full cursor-grab touch-none active:cursor-grabbing"
+        />
+      </div>
 
-      {/* Direct Thumb-Friendly Node Selector Strip */}
-      <div className="border-t border-[#1E2430] bg-[#0B0F17] px-3 py-2.5">
-        <p className="mb-2 font-mono text-[11px] text-zinc-500">
-          Drag globe to orbit · Scroll to zoom · Tap any node to inspect
-          evidence:
-        </p>
-        <div className="flex flex-wrap gap-1.5">
-          {nodes.map((node) => {
-            const active = node.id === selectedNode;
-            return (
-              <button
-                key={node.id}
-                type="button"
-                onClick={() => onSelectNode(node.id)}
-                className={`min-h-[36px] rounded-lg border px-2.5 py-1.5 font-mono text-xs transition ${
-                  active
-                    ? "border-cyan-400 bg-cyan-500/20 font-semibold text-cyan-200"
-                    : "border-[#1E2430] bg-[#0E121A] text-zinc-300 hover:border-zinc-700"
-                }`}
-              >
-                {node.tag}
-              </button>
-            );
-          })}
-        </div>
+      <div className="flex flex-wrap gap-1.5 border-t border-[#1E2430] bg-[#0B0F17] px-3 py-2.5">
+        {nodes.map((node) => {
+          const active = node.id === selectedNode;
+          const style = STATUS_COLORS[node.status];
+          return (
+            <button
+              key={node.id}
+              type="button"
+              onClick={() => onSelectNode(node.id)}
+              className={`min-h-[34px] rounded-lg border px-2.5 py-1 font-mono text-[11px] transition ${
+                active
+                  ? "border-cyan-400 bg-cyan-500/20 font-semibold text-white"
+                  : `${style.badge} opacity-85 hover:opacity-100`
+              }`}
+            >
+              {node.tag}
+            </button>
+          );
+        })}
       </div>
     </div>
   );
