@@ -1,9 +1,24 @@
 import { NextRequest, NextResponse } from "next/server";
+import { lookup } from "node:dns/promises";
+import net from "node:net";
 
 export interface DiscoveredCandidate {
   path: string;
-  score: number;
+  similarityIndex: number;
   source: "sitemap" | "html-link" | "root-fallback";
+}
+
+export interface SiteLinkAudit {
+  path: string;
+  status: number;
+  latencyMs: number;
+  severity: "healthy" | "redirect" | "broken";
+}
+
+export interface ArchiveSnapshot {
+  timestamp: string;
+  date: string;
+  url: string;
 }
 
 export interface ProbePayload {
@@ -18,12 +33,65 @@ export interface ProbePayload {
   contentType: string | null;
   checkedAt: string;
   discoveredRoutes: DiscoveredCandidate[];
+  siteAudit: SiteLinkAudit[];
   archive: {
     available: boolean;
     url: string | null;
     closestDate: string | null;
     firstDate: string | null;
+    snapshots: ArchiveSnapshot[];
   };
+}
+
+function isRestrictedIp(ip: string): boolean {
+  const normalized = ip.toLowerCase().replace(/^::ffff:/, "");
+
+  if (net.isIPv4(normalized)) {
+    const parts = normalized.split(".").map(Number);
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return true;
+    const [a, b] = parts;
+    if (a === 0) return true; // 0.0.0.0/8
+    if (a === 10) return true; // 10.0.0.0/8 private
+    if (a === 127) return true; // 127.0.0.0/8 loopback
+    if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 private
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16 private
+    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+    if (a >= 224) return true; // Multicast & reserved
+    return false;
+  }
+
+  if (net.isIPv6(normalized)) {
+    if (normalized === "::1" || normalized === "::") return true;
+    if (normalized.startsWith("fe80:")) return true; // Link-local
+    if (normalized.startsWith("fc") || normalized.startsWith("fd")) return true; // Unique local
+    return false;
+  }
+
+  return true;
+}
+
+async function assertSafePublicHost(hostname: string): Promise<boolean> {
+  const lower = hostname.toLowerCase();
+  if (
+    lower === "localhost" ||
+    lower.endsWith(".local") ||
+    lower.endsWith(".internal")
+  ) {
+    return false;
+  }
+
+  if (net.isIP(lower)) {
+    return !isRestrictedIp(lower);
+  }
+
+  try {
+    const records = await lookup(lower, { all: true });
+    if (!records || records.length === 0) return false;
+    return records.every((rec) => !isRestrictedIp(rec.address));
+  } catch {
+    return false;
+  }
 }
 
 function formatCdxDate(ts?: string | null): string | null {
@@ -53,33 +121,35 @@ function levenshteinDistance(a: string, b: string): number {
   return dp[m][n];
 }
 
-function scoreRouteSimilarity(missingPath: string, candidatePath: string): number {
+function computeLexicalIndex(missingPath: string, candidatePath: string): number {
   const cleanMissing = missingPath.toLowerCase().replace(/^\/+|\/+$/g, "");
   const cleanCand = candidatePath.toLowerCase().replace(/^\/+|\/+$/g, "");
-  if (!cleanCand) return 52;
-  if (cleanMissing === cleanCand) return 99;
+  if (!cleanCand) return 50;
+  if (cleanMissing === cleanCand) return 98;
 
   const maxLen = Math.max(cleanMissing.length, cleanCand.length, 1);
   const dist = levenshteinDistance(cleanMissing, cleanCand);
-  const editSimilarity = Math.max(0, 1 - dist / maxLen);
+  const editRatio = Math.max(0, 1 - dist / maxLen);
 
   const missingTokens = cleanMissing.split(/[-_/]+/).filter(Boolean);
   const candTokens = cleanCand.split(/[-_/]+/).filter(Boolean);
-  const sharedTokens = missingTokens.filter((t) => candTokens.includes(t)).length;
-  const tokenBoost =
-    missingTokens.length > 0 ? (sharedTokens / missingTokens.length) * 0.35 : 0;
+  const shared = missingTokens.filter((t) => candTokens.includes(t)).length;
+  const tokenRatio =
+    missingTokens.length > 0 ? shared / missingTokens.length : 0;
 
-  const rawScore = Math.round((editSimilarity * 0.65 + tokenBoost) * 100);
-  return Math.min(96, Math.max(38, rawScore));
+  const weighted = Math.round((editRatio * 0.65 + tokenRatio * 0.35) * 100);
+  return Math.min(95, Math.max(35, weighted));
 }
 
-async function discoverLiveRoutes(
+async function discoverAndAuditOrigin(
   origin: string,
   missingPath: string
-): Promise<DiscoveredCandidate[]> {
+): Promise<{
+  candidates: DiscoveredCandidate[];
+  siteAudit: SiteLinkAudit[];
+}> {
   const found = new Map<string, "sitemap" | "html-link">();
 
-  // 1. Attempt sitemap.xml discovery on target origin
   try {
     const smRes = await fetch(`${origin}/sitemap.xml`, {
       cache: "no-store",
@@ -88,23 +158,22 @@ async function discoverLiveRoutes(
     if (smRes.ok) {
       const xml = await smRes.text();
       const locMatches = xml.match(/<loc>(.*?)<\/loc>/gi) || [];
-      for (const tag of locMatches.slice(0, 30)) {
-        const urlStr = tag.replace(/<\/?loc>/gi, "").trim();
+      for (const tag of locMatches.slice(0, 25)) {
+        const rawLoc = tag.replace(/<\/?loc>/gi, "").trim();
         try {
-          const parsed = new URL(urlStr);
-          if (parsed.pathname && parsed.pathname !== missingPath) {
-            found.set(parsed.pathname, "sitemap");
+          const u = new URL(rawLoc);
+          if (u.pathname && u.pathname !== missingPath) {
+            found.set(u.pathname, "sitemap");
           }
         } catch {
-          // skip invalid loc
+          // ignore malformed loc
         }
       }
     }
   } catch {
-    // Sitemap not available
+    // sitemap unavailable
   }
 
-  // 2. Extract real <a href="..."> paths from target origin homepage
   try {
     const homeRes = await fetch(origin, {
       cache: "no-store",
@@ -113,29 +182,29 @@ async function discoverLiveRoutes(
     if (homeRes.ok) {
       const html = await homeRes.text();
       const hrefMatches = html.match(/href=["'](\/[^"'#?]+)["']/gi) || [];
-      for (const attr of hrefMatches.slice(0, 40)) {
-        const pathMatch = attr.match(/href=["'](\/[^"'#?]+)["']/i);
-        const extracted = pathMatch?.[1];
+      for (const attr of hrefMatches.slice(0, 35)) {
+        const match = attr.match(/href=["'](\/[^"'#?]+)["']/i);
+        const path = match?.[1];
         if (
-          extracted &&
-          !extracted.startsWith("/_next") &&
-          !extracted.startsWith("/api") &&
-          extracted !== missingPath &&
-          !found.has(extracted)
+          path &&
+          !path.startsWith("/_next") &&
+          !path.startsWith("/api") &&
+          path !== missingPath &&
+          !found.has(path)
         ) {
-          found.set(extracted, "html-link");
+          found.set(path, "html-link");
         }
       }
     }
   } catch {
-    // Homepage HTML extraction skipped
+    // homepage HTML skipped
   }
 
   const candidates: DiscoveredCandidate[] = [];
   found.forEach((source, path) => {
     candidates.push({
       path,
-      score: scoreRouteSimilarity(missingPath, path),
+      similarityIndex: computeLexicalIndex(missingPath, path),
       source,
     });
   });
@@ -143,12 +212,51 @@ async function discoverLiveRoutes(
   if (!found.has("/")) {
     candidates.push({
       path: "/",
-      score: scoreRouteSimilarity(missingPath, "/"),
+      similarityIndex: computeLexicalIndex(missingPath, "/"),
       source: "root-fallback",
     });
   }
 
-  return candidates.sort((a, b) => b.score - a.score).slice(0, 5);
+  candidates.sort((a, b) => b.similarityIndex - a.similarityIndex);
+
+  // Bounded concurrent health scan on up to 5 discovered internal routes
+  const pathsToAudit = Array.from(
+    new Set([missingPath, ...candidates.slice(0, 4).map((c) => c.path)])
+  ).slice(0, 5);
+
+  const siteAudit: SiteLinkAudit[] = await Promise.all(
+    pathsToAudit.map(async (p) => {
+      const t0 = Date.now();
+      try {
+        const res = await fetch(`${origin}${p}`, {
+          method: "GET",
+          redirect: "manual",
+          cache: "no-store",
+          signal: AbortSignal.timeout(3000),
+        });
+        const latencyMs = Date.now() - t0;
+        const severity: SiteLinkAudit["severity"] =
+          res.status >= 400
+            ? "broken"
+            : res.status >= 300
+            ? "redirect"
+            : "healthy";
+        return { path: p, status: res.status, latencyMs, severity };
+      } catch {
+        return {
+          path: p,
+          status: 504,
+          latencyMs: Date.now() - t0,
+          severity: "broken",
+        };
+      }
+    })
+  );
+
+  return {
+    candidates: candidates.slice(0, 6),
+    siteAudit,
+  };
 }
 
 export async function GET(request: NextRequest) {
@@ -168,20 +276,30 @@ export async function GET(request: NextRequest) {
   try {
     if (raw.startsWith("http://") || raw.startsWith("https://")) {
       const parsed = new URL(raw);
-      if (
-        parsed.hostname === "localhost" ||
-        parsed.hostname === "127.0.0.1" ||
-        parsed.hostname.endsWith(".local")
-      ) {
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
         return NextResponse.json(
-          { error: "Local network targets are restricted" },
+          { error: "Only HTTP/HTTPS protocols are permitted" },
           { status: 400 }
         );
       }
+
+      isInternal = parsed.origin === request.nextUrl.origin;
+      if (!isInternal) {
+        const safe = await assertSafePublicHost(parsed.hostname);
+        if (!safe) {
+          return NextResponse.json(
+            {
+              error:
+                "SSRF Protection: Private, loopback, or restricted network hosts are blocked.",
+            },
+            { status: 403 }
+          );
+        }
+      }
+
       targetUrl = parsed.toString();
       targetOrigin = parsed.origin;
       targetPathname = parsed.pathname || "/";
-      isInternal = parsed.origin === request.nextUrl.origin;
     } else {
       const normalized = raw.startsWith("/") ? raw : `/${raw}`;
       targetOrigin = request.nextUrl.origin;
@@ -191,7 +309,7 @@ export async function GET(request: NextRequest) {
     }
   } catch {
     return NextResponse.json(
-      { error: "Malformed URL syntax" },
+      { error: "Malformed URL or route path" },
       { status: 400 }
     );
   }
@@ -223,51 +341,53 @@ export async function GET(request: NextRequest) {
 
   const latencyMs = Date.now() - start;
 
-  // Run route discovery & Wayback CDX check concurrently
-  const [discoveredRoutes, archive] = await Promise.all([
-    discoverLiveRoutes(targetOrigin, targetPathname),
+  const [{ candidates, siteAudit }, archive] = await Promise.all([
+    discoverAndAuditOrigin(targetOrigin, targetPathname),
     (async () => {
       let available = false;
       let url: string | null = null;
       let closestDate: string | null = null;
       let firstDate: string | null = null;
+      const snapshots: ArchiveSnapshot[] = [];
 
       try {
-        const availRes = await fetch(
-          `https://archive.org/wayback/available?url=${encodeURIComponent(
+        const cdxRes = await fetch(
+          `https://web.archive.org/cdx/search/cdx?url=${encodeURIComponent(
             targetUrl
-          )}`,
-          { cache: "no-store", signal: AbortSignal.timeout(3500) }
+          )}&output=json&limit=5&collapse=timestamp:6&fl=timestamp,original`,
+          { cache: "no-store", signal: AbortSignal.timeout(4000) }
         );
-        if (availRes.ok) {
-          const availJson = await availRes.json();
-          const closest = availJson?.archived_snapshots?.closest;
-          if (closest?.available && closest?.url) {
-            available = true;
-            url = closest.url;
-            closestDate = formatCdxDate(closest.timestamp);
-          }
-        }
 
-        if (available) {
-          const cdxRes = await fetch(
-            `https://web.archive.org/cdx/search/cdx?url=${encodeURIComponent(
-              targetUrl
-            )}&output=json&limit=1&fl=timestamp`,
-            { cache: "no-store", signal: AbortSignal.timeout(3500) }
-          );
-          if (cdxRes.ok) {
-            const cdxRows = await cdxRes.json();
-            if (Array.isArray(cdxRows) && cdxRows.length > 1 && cdxRows[1]?.[0]) {
-              firstDate = formatCdxDate(String(cdxRows[1][0]));
+        if (cdxRes.ok) {
+          const rows = await cdxRes.json();
+          if (Array.isArray(rows) && rows.length > 1) {
+            for (const row of rows.slice(1)) {
+              const ts = String(row[0] || "");
+              const orig = String(row[1] || targetUrl);
+              const formatted = formatCdxDate(ts);
+              if (formatted) {
+                snapshots.push({
+                  timestamp: ts,
+                  date: formatted,
+                  url: `https://web.archive.org/web/${ts}/${orig}`,
+                });
+              }
             }
           }
         }
+
+        if (snapshots.length > 0) {
+          available = true;
+          firstDate = snapshots[0].date;
+          const latest = snapshots[snapshots.length - 1];
+          closestDate = latest.date;
+          url = latest.url;
+        }
       } catch {
-        // Wayback unavailable
+        // Archive unavailable
       }
 
-      return { available, url, closestDate, firstDate };
+      return { available, url, closestDate, firstDate, snapshots };
     })(),
   ]);
 
@@ -282,7 +402,8 @@ export async function GET(request: NextRequest) {
     serverHeader,
     contentType,
     checkedAt: new Date().toISOString(),
-    discoveredRoutes,
+    discoveredRoutes: candidates,
+    siteAudit,
     archive,
   };
 
