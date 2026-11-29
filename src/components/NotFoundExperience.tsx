@@ -1,9 +1,9 @@
 "use client";
 
 import { usePathname } from "next/navigation";
-import ForensicsLab from "./ForensicsLab";
+import SignalWorldLab from "./SignalWorldLab";
 
 export default function NotFoundExperience() {
   const pathname = usePathname() || "/lost-signal-demo";
-  return <ForensicsLab initialTarget={pathname} forced404={true} />;
+  return <SignalWorldLab initialTarget={pathname} forced404={true} />;
 }
