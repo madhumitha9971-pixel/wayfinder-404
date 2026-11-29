@@ -8,7 +8,7 @@ export default function HomePage() {
   const router = useRouter();
   const [target, setTarget] = useState("/lost-signal-demo");
 
-  const handleLaunch = (e: FormEvent) => {
+  const handleLaunch = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const clean = target.trim() || "/lost-signal-demo";
     if (clean.startsWith("http://") || clean.startsWith("https://")) {
@@ -63,6 +63,7 @@ export default function HomePage() {
               value={target}
               onChange={(e) => setTarget(e.target.value)}
               placeholder="/lost-signal-demo or https://example.com/missing"
+              aria-label="Resource URL or path to investigate"
               className="w-full bg-transparent font-mono text-sm text-white placeholder-zinc-600 focus:outline-none"
             />
           </div>
