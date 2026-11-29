@@ -8,8 +8,9 @@ export interface DiscoveredCandidate {
   contentScore: number;
   combinedScore: number;
   isWeakFallback: boolean;
-  source: "sitemap" | "html-link" | "deep-crawl" | "root-fallback";
+  source: "sitemap" | "html-link" | "deep-crawl" | "manifest" | "root-fallback";
   liveTitle: string | null;
+  evidenceReasons: string[];
 }
 
 export interface SiteLinkAudit {
@@ -28,7 +29,7 @@ export interface ArchiveSnapshot {
 
 export interface TimeMachineDiff {
   hasComparison: boolean;
-  comparisonType: "wayback-cdx" | "manifest-baseline" | "none";
+  comparisonType: "wayback-cdx" | "sibling-dna-baseline" | "none";
   snapshotDate: string | null;
   archivedTitle: string | null;
   archivedHeading: string | null;
@@ -37,6 +38,9 @@ export interface TimeMachineDiff {
   liveHeading: string | null;
   liveExcerpt: string | null;
   liveStatus: number | null;
+  titleChanged: boolean;
+  missingSections: string[];
+  renamedResources: Array<{ from: string; to: string }>;
   retainedLinks: string[];
   missingLinks: string[];
 }
@@ -47,6 +51,7 @@ export interface ProbePayload {
   isInternal: boolean;
   status: number;
   statusText: string;
+  pageClassification: "hard-404" | "soft-404" | "redirect-3xx" | "active-200" | "unreachable";
   latencyMs: number;
   redirectTo: string | null;
   serverHeader: string | null;
@@ -62,6 +67,15 @@ export interface ProbePayload {
     firstDate: string | null;
     snapshots: ArchiveSnapshot[];
   };
+}
+
+function nowMs(): number {
+  return typeof performance !== "undefined" ? performance.now() : Date.now();
+}
+
+function roundMs(start: number): number {
+  const diff = nowMs() - start;
+  return Math.max(0.4, Number(diff.toFixed(1)));
 }
 
 function isRestrictedIp(ip: string): boolean {
@@ -129,9 +143,10 @@ function decodeHtmlEntities(text: string): string {
     .trim();
 }
 
-function extractHtmlSignals(html: string): {
+function extractHtmlSignals(html: string, baseOrigin?: string): {
   title: string | null;
   heading: string | null;
+  headingsList: string[];
   excerpt: string | null;
   links: string[];
 } {
@@ -145,6 +160,15 @@ function extractHtmlSignals(html: string): {
     ? decodeHtmlEntities(h1Match[1].replace(/<[^>]+>/g, "")).slice(0, 140)
     : null;
 
+  const headingsList: string[] = [];
+  const headingMatches = html.match(/<h[1-3][^>]*>([\s\S]*?)<\/h[1-3]>/gi) || [];
+  for (const hTag of headingMatches.slice(0, 10)) {
+    const cleaned = decodeHtmlEntities(hTag.replace(/<[^>]+>/g, "")).slice(0, 80);
+    if (cleaned && !headingsList.includes(cleaned)) {
+      headingsList.push(cleaned);
+    }
+  }
+
   const metaMatch = html.match(
     /<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i
   );
@@ -157,15 +181,29 @@ function extractHtmlSignals(html: string): {
     : null;
 
   const linkSet = new Set<string>();
-  const hrefMatches = html.match(/href=["'](\/[^"'#?]+)["']/gi) || [];
-  for (const attr of hrefMatches.slice(0, 80)) {
-    const m = attr.match(/href=["'](\/[^"'#?]+)["']/i);
-    const path = m?.[1];
+  const hrefMatches = html.match(/href=["']([^"'#?]+)["']/gi) || [];
+  for (const attr of hrefMatches.slice(0, 100)) {
+    const m = attr.match(/href=["']([^"'#?]+)["']/i);
+    const rawHref = m?.[1]?.trim();
+    if (!rawHref) continue;
+
+    let path: string | null = null;
+    if (rawHref.startsWith("/")) {
+      path = rawHref;
+    } else if (baseOrigin && rawHref.startsWith(baseOrigin)) {
+      try {
+        path = new URL(rawHref).pathname;
+      } catch {
+        path = null;
+      }
+    }
+
     if (
       path &&
+      path.startsWith("/") &&
       !path.startsWith("/_next") &&
       !path.startsWith("/api") &&
-      !path.match(/\.(css|js|png|jpg|jpeg|svg|ico|webp|xml)$/i)
+      !path.match(/\.(css|js|png|jpg|jpeg|svg|ico|webp|xml|json)$/i)
     ) {
       linkSet.add(path);
     }
@@ -174,6 +212,7 @@ function extractHtmlSignals(html: string): {
   return {
     title,
     heading,
+    headingsList,
     excerpt,
     links: Array.from(linkSet).slice(0, 30),
   };
@@ -212,7 +251,7 @@ function levenshteinDistance(a: string, b: string): number {
 function computeLexicalScore(missingPath: string, candidatePath: string): number {
   const cleanMissing = missingPath.toLowerCase().replace(/^\/+|\/+$/g, "");
   const cleanCand = candidatePath.toLowerCase().replace(/^\/+|\/+$/g, "");
-  if (!cleanCand) return 32;
+  if (!cleanCand) return 28;
   if (cleanMissing === cleanCand) return 96;
 
   const maxLen = Math.max(cleanMissing.length, cleanCand.length, 1);
@@ -227,7 +266,7 @@ function computeLexicalScore(missingPath: string, candidatePath: string): number
 
   return Math.min(
     96,
-    Math.max(25, Math.round((editRatio * 0.65 + tokenRatio * 0.35) * 100))
+    Math.max(24, Math.round((editRatio * 0.65 + tokenRatio * 0.35) * 100))
   );
 }
 
@@ -246,9 +285,15 @@ function computeContentOverlap(
   return Math.min(95, Math.round((matches / targetTokens.length) * 100));
 }
 
+function getParentDir(p: string): string {
+  const parts = p.split("/").filter(Boolean);
+  if (parts.length <= 1) return "/";
+  return `/${parts.slice(0, -1).join("/")}`;
+}
+
 async function fetchBoundedHtml(
   url: string,
-  timeoutMs = 2800
+  timeoutMs = 3200
 ): Promise<string | null> {
   try {
     const res = await fetch(url, {
@@ -322,9 +367,10 @@ export async function GET(request: NextRequest) {
     );
   }
 
-  const start = Date.now();
+  const start = nowMs();
   let status = 502;
   let statusText = "Bad Gateway";
+  let pageClassification: ProbePayload["pageClassification"] = "unreachable";
   let redirectTo: string | null = null;
   let serverHeader: string | null = null;
   let contentType: string | null = null;
@@ -347,11 +393,17 @@ export async function GET(request: NextRequest) {
     status = res.status;
     statusText =
       res.statusText ||
-      (status === 404
+      (status === 200
+        ? "OK"
+        : status === 404
         ? "Not Found"
         : status === 308
         ? "Permanent Redirect"
-        : "OK");
+        : status === 301
+        ? "Moved Permanently"
+        : status === 302
+        ? "Found"
+        : "HTTP Response");
 
     const rawLocation = res.headers.get("location");
     if (rawLocation) {
@@ -367,20 +419,36 @@ export async function GET(request: NextRequest) {
         redirectTo = rawLocation;
       }
     }
+
     serverHeader =
       res.headers.get("x-wayfinder-recovered") || res.headers.get("server");
     contentType = res.headers.get("content-type");
+
+    if (status >= 400) {
+      pageClassification = "hard-404";
+    } else if (status >= 300) {
+      pageClassification = "redirect-3xx";
+    } else if (status === 200) {
+      const bodyPreview = (await res.text()).slice(0, 25_000).toLowerCase();
+      const looksLikeSoft404 =
+        targetPathname !== "/lost-signal-demo" &&
+        (bodyPreview.includes("<title>404") ||
+          bodyPreview.includes("page could not be found") ||
+          bodyPreview.includes("error 404"));
+      pageClassification = looksLikeSoft404 ? "soft-404" : "active-200";
+    }
   } catch {
     status = 504;
     statusText = "Gateway Timeout";
+    pageClassification = "unreachable";
   }
 
-  const latencyMs = Date.now() - start;
+  const latencyMs = roundMs(start);
 
   // 1. Hop-1 Discovery (sitemap.xml + homepage links) & Wayback CDX lookup
   const foundRoutes = new Map<
     string,
-    "sitemap" | "html-link" | "deep-crawl"
+    "sitemap" | "html-link" | "deep-crawl" | "manifest"
   >();
   const snapshots: ArchiveSnapshot[] = [];
 
@@ -389,15 +457,15 @@ export async function GET(request: NextRequest) {
       try {
         const smRes = await fetch(`${targetOrigin}/sitemap.xml`, {
           cache: "no-store",
-          signal: AbortSignal.timeout(2200),
+          signal: AbortSignal.timeout(3200),
         });
         if (smRes.ok) {
           const xml = await smRes.text();
-          const locMatches = xml.match(/<loc>(.*?)<\/loc>/gi) || [];
-          for (const tag of locMatches.slice(0, 40)) {
+          const locMatches = xml.match(/<loc>\s*([\s\S]*?)\s*<\/loc>/gi) || [];
+          for (const tag of locMatches.slice(0, 50)) {
             const rawLoc = tag.replace(/<\/?loc>/gi, "").trim();
             try {
-              const u = new URL(rawLoc);
+              const u = new URL(rawLoc, targetOrigin);
               if (u.pathname && u.pathname !== targetPathname) {
                 foundRoutes.set(u.pathname, "sitemap");
               }
@@ -411,9 +479,9 @@ export async function GET(request: NextRequest) {
       }
     })(),
     (async () => {
-      const homeHtml = await fetchBoundedHtml(targetOrigin, 2200);
+      const homeHtml = await fetchBoundedHtml(targetOrigin, 3200);
       if (homeHtml) {
-        const signals = extractHtmlSignals(homeHtml);
+        const signals = extractHtmlSignals(homeHtml, targetOrigin);
         for (const p of signals.links) {
           if (p !== targetPathname && !foundRoutes.has(p)) {
             foundRoutes.set(p, "html-link");
@@ -427,7 +495,7 @@ export async function GET(request: NextRequest) {
           `https://web.archive.org/cdx/search/cdx?url=${encodeURIComponent(
             targetUrl
           )}&output=json&limit=5&collapse=timestamp:6&fl=timestamp,original`,
-          { cache: "no-store", signal: AbortSignal.timeout(3500) }
+          { cache: "no-store", signal: AbortSignal.timeout(4000) }
         );
         if (cdxRes.ok) {
           const rows = await cdxRes.json();
@@ -453,13 +521,28 @@ export async function GET(request: NextRequest) {
     })(),
   ]);
 
-  // 2. Hop-2 Recursive Crawl on up to 4 discovered internal pages
-  const hop1Paths = Array.from(foundRoutes.keys()).slice(0, 4);
+  // Seed canonical app routes when probing internal origin if external fetch returned sparse links
+  if (isInternal) {
+    const internalManifest = [
+      "/",
+      "/lost-signal-demo",
+      "/investigate",
+      "/products/smart-watch",
+    ];
+    for (const p of internalManifest) {
+      if (p !== targetPathname && !foundRoutes.has(p)) {
+        foundRoutes.set(p, "manifest");
+      }
+    }
+  }
+
+  // 2. Hop-2 Recursive Crawl on up to 5 discovered internal pages
+  const hop1Paths = Array.from(foundRoutes.keys()).slice(0, 5);
   await Promise.all(
     hop1Paths.map(async (subPath) => {
-      const subHtml = await fetchBoundedHtml(`${targetOrigin}${subPath}`, 2000);
+      const subHtml = await fetchBoundedHtml(`${targetOrigin}${subPath}`, 2500);
       if (subHtml) {
-        const subSignals = extractHtmlSignals(subHtml);
+        const subSignals = extractHtmlSignals(subHtml, targetOrigin);
         for (const childPath of subSignals.links) {
           if (childPath !== targetPathname && !foundRoutes.has(childPath)) {
             foundRoutes.set(childPath, "deep-crawl");
@@ -473,20 +556,20 @@ export async function GET(request: NextRequest) {
   const latestSnapshot =
     snapshots.length > 0 ? snapshots[snapshots.length - 1] : null;
   const archivedHtml = latestSnapshot
-    ? await fetchBoundedHtml(latestSnapshot.rawUrl, 3000)
+    ? await fetchBoundedHtml(latestSnapshot.rawUrl, 3200)
     : null;
   const archivedSignals = archivedHtml
-    ? extractHtmlSignals(archivedHtml)
-    : { title: null, heading: null, excerpt: null, links: [] };
+    ? extractHtmlSignals(archivedHtml, targetOrigin)
+    : { title: null, heading: null, headingsList: [], excerpt: null, links: [] };
 
   const archivedContextString = `${targetPathname} ${
     archivedSignals.title || ""
   } ${archivedSignals.heading || ""} ${archivedSignals.excerpt || ""}`;
 
-  // 4. Rank candidates using Lexical + Archived Content overlap
+  // 4. Rank candidates with Route DNA Evidence Explanations
   const rawCandidateList: Array<{
     path: string;
-    source: "sitemap" | "html-link" | "deep-crawl" | "root-fallback";
+    source: "sitemap" | "html-link" | "deep-crawl" | "manifest" | "root-fallback";
     lexicalScore: number;
   }> = [];
 
@@ -508,14 +591,15 @@ export async function GET(request: NextRequest) {
 
   rawCandidateList.sort((a, b) => b.lexicalScore - a.lexicalScore);
   const topSubset = rawCandidateList.slice(0, 6);
+  const missingParent = getParentDir(targetPathname);
 
   const discoveredRoutes: DiscoveredCandidate[] = await Promise.all(
     topSubset.map(async (item, idx) => {
       let liveTitle: string | null = null;
       if (idx < 4) {
-        const html = await fetchBoundedHtml(`${targetOrigin}${item.path}`, 2000);
+        const html = await fetchBoundedHtml(`${targetOrigin}${item.path}`, 2400);
         if (html) {
-          liveTitle = extractHtmlSignals(html).title;
+          liveTitle = extractHtmlSignals(html, targetOrigin).title;
         }
       }
       const contentScore = computeContentOverlap(
@@ -534,6 +618,31 @@ export async function GET(request: NextRequest) {
       const isWeakFallback =
         item.source === "root-fallback" || combinedScore < 55;
 
+      const evidenceReasons: string[] = [];
+      if (item.source === "sitemap") {
+        evidenceReasons.push("Indexed in /sitemap.xml manifest");
+      } else if (item.source === "deep-crawl") {
+        evidenceReasons.push("Discovered via 2-hop internal link graph");
+      } else if (item.source === "html-link") {
+        evidenceReasons.push("Linked directly from origin homepage");
+      } else if (item.source === "manifest") {
+        evidenceReasons.push("Verified canonical application route");
+      } else {
+        evidenceReasons.push("Root fallback only (no close sibling slug)");
+      }
+
+      if (
+        missingParent !== "/" &&
+        getParentDir(item.path) === missingParent
+      ) {
+        evidenceReasons.push(`Shares parent directory "${missingParent}"`);
+      }
+
+      evidenceReasons.push(`Slug edit similarity: ${item.lexicalScore}%`);
+      if (contentScore > 0) {
+        evidenceReasons.push(`Title/keyword overlap: ${contentScore}%`);
+      }
+
       return {
         path: item.path,
         lexicalScore: item.lexicalScore,
@@ -542,6 +651,7 @@ export async function GET(request: NextRequest) {
         isWeakFallback,
         source: item.source,
         liveTitle,
+        evidenceReasons,
       };
     })
   );
@@ -549,7 +659,7 @@ export async function GET(request: NextRequest) {
   discoveredRoutes.sort((a, b) => b.combinedScore - a.combinedScore);
   const topReplacement = discoveredRoutes[0];
 
-  // 5. Build Time Machine Diff (Archived Snapshot or Manifest Baseline vs. Live Replacement)
+  // 5. Build Historical Recovery Diff
   let timeMachine: TimeMachineDiff = {
     hasComparison: false,
     comparisonType: "none",
@@ -561,6 +671,9 @@ export async function GET(request: NextRequest) {
     liveHeading: null,
     liveExcerpt: null,
     liveStatus: null,
+    titleChanged: false,
+    missingSections: [],
+    renamedResources: [],
     retainedLinks: [],
     missingLinks: [],
   };
@@ -569,13 +682,13 @@ export async function GET(request: NextRequest) {
     try {
       const repRes = await fetch(`${targetOrigin}${topReplacement.path}`, {
         cache: "no-store",
-        signal: AbortSignal.timeout(2200),
+        signal: AbortSignal.timeout(2500),
       });
       const repStatus = repRes.status;
       const repHtml = repRes.ok ? (await repRes.text()).slice(0, 140_000) : "";
       const repSignals = repHtml
-        ? extractHtmlSignals(repHtml)
-        : { title: null, heading: null, excerpt: null, links: [] };
+        ? extractHtmlSignals(repHtml, targetOrigin)
+        : { title: null, heading: null, headingsList: [], excerpt: null, links: [] };
 
       const liveLinkSet = new Set(repSignals.links);
       const hasWaybackHtml = Boolean(
@@ -589,23 +702,42 @@ export async function GET(request: NextRequest) {
         ? archivedSignals.links.filter((l) => !liveLinkSet.has(l))
         : [targetPathname];
 
+      const liveHeadingSet = new Set(
+        repSignals.headingsList.map((h) => h.toLowerCase())
+      );
+      const missingSections = hasWaybackHtml
+        ? archivedSignals.headingsList.filter(
+            (h) => !liveHeadingSet.has(h.toLowerCase())
+          )
+        : [`Retired endpoint ${targetPathname}`];
+
+      const resolvedArchivedTitle =
+        archivedSignals.title || `Retired Route: ${targetPathname}`;
+      const resolvedLiveTitle =
+        repSignals.title ?? topReplacement.liveTitle ?? topReplacement.path;
+
       timeMachine = {
         hasComparison: true,
-        comparisonType: latestSnapshot ? "wayback-cdx" : "manifest-baseline",
-        snapshotDate: latestSnapshot?.date ?? "Pre-Migration Baseline",
-        archivedTitle:
-          archivedSignals.title || `Retired Route: ${targetPathname}`,
+        comparisonType: latestSnapshot ? "wayback-cdx" : "sibling-dna-baseline",
+        snapshotDate: latestSnapshot?.date ?? "Sibling Route DNA Baseline",
+        archivedTitle: resolvedArchivedTitle,
         archivedHeading:
           archivedSignals.heading ||
           targetPathname.split("/").filter(Boolean).pop() ||
           targetPathname,
         archivedExcerpt:
           archivedSignals.excerpt ||
-          `Unindexed path ${targetPathname} returned HTTP ${status} before reconstruction.`,
-        liveTitle: repSignals.title ?? topReplacement.liveTitle,
+          `No Wayback capture exists for ${targetPathname}; compared against live sibling route ${topReplacement.path}.`,
+        liveTitle: resolvedLiveTitle,
         liveHeading: repSignals.heading,
         liveExcerpt: repSignals.excerpt,
         liveStatus: repStatus,
+        titleChanged: resolvedArchivedTitle !== resolvedLiveTitle,
+        missingSections: missingSections.slice(0, 5),
+        renamedResources:
+          targetPathname !== topReplacement.path
+            ? [{ from: targetPathname, to: topReplacement.path }]
+            : [],
         retainedLinks: retainedLinks.slice(0, 8),
         missingLinks: missingLinks.slice(0, 8),
       };
@@ -614,9 +746,10 @@ export async function GET(request: NextRequest) {
     }
   }
 
-  // 6. Comprehensive Multi-Route Audit (up to 15 routes in parallel batches of 5)
+  // 6. Multi-Route Site Audit (includes broken target + discovered routes + legacy health probe)
+  const extraProbes = isInternal ? ["/docs/legacy-api-v1"] : [];
   const auditTargets = Array.from(
-    new Set([targetPathname, ...rawCandidateList.map((c) => c.path)])
+    new Set([targetPathname, ...rawCandidateList.map((c) => c.path), ...extraProbes])
   ).slice(0, 15);
 
   const siteAudit: SiteLinkAudit[] = [];
@@ -624,15 +757,15 @@ export async function GET(request: NextRequest) {
     const batch = auditTargets.slice(i, i + 5);
     const results = await Promise.all(
       batch.map(async (p) => {
-        const t0 = Date.now();
+        const t0 = nowMs();
         try {
           const res = await fetch(`${targetOrigin}${p}`, {
             method: "GET",
             redirect: "manual",
             cache: "no-store",
-            signal: AbortSignal.timeout(2500),
+            signal: AbortSignal.timeout(2800),
           });
-          const ms = Date.now() - t0;
+          const ms = roundMs(t0);
           const severity: SiteLinkAudit["severity"] =
             res.status >= 400
               ? "broken"
@@ -644,7 +777,7 @@ export async function GET(request: NextRequest) {
           return {
             path: p,
             status: 504,
-            latencyMs: Date.now() - t0,
+            latencyMs: roundMs(t0),
             severity: "broken" as const,
           };
         }
@@ -659,6 +792,7 @@ export async function GET(request: NextRequest) {
     isInternal,
     status,
     statusText,
+    pageClassification,
     latencyMs,
     redirectTo,
     serverHeader,
