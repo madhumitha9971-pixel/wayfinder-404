@@ -13,9 +13,9 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "WAYFINDER 404 · Lost Route Intelligence Platform",
+  title: "WAYFINDER — Signal Forensics Lab",
   description:
-    "Cyber navigation intelligence system for HTTP 404 route autopsy, Wayback archive recovery, and lost traveler telemetry.",
+    "Web resource intelligence platform for investigating missing routes, reconstructing Route DNA, and recovering lost destinations.",
 };
 
 export default function RootLayout({
@@ -25,7 +25,7 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="en" className={`${inter.variable} ${jetbrainsMono.variable} dark`}>
-      <body className="cyber-grid font-sans text-slate-200 antialiased selection:bg-cyan-400/30 selection:text-cyan-100">
+      <body className="bg-[#0B0D10] font-sans text-zinc-200 antialiased selection:bg-blue-500/30 selection:text-blue-100">
         {children}
       </body>
     </html>
