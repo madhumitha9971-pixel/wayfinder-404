@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
-import { Compass, Minus, Plus, RotateCcw } from "lucide-react";
+import { Compass, Minus, Plus, RotateCcw, ShieldCheck } from "lucide-react";
 
 export type NodeKey =
   | "target"
@@ -14,7 +14,8 @@ export interface GlobeNodeInfo {
   id: NodeKey;
   label: string;
   tag: string;
-  description?: string;
+  evidenceTitle: string;
+  evidenceDetail: string;
   confidence?: number;
   status: "broken" | "recovered" | "archive" | "neutral";
 }
@@ -42,31 +43,35 @@ const BASE_NODE_COORDS: Record<NodeKey, Vec3> = {
 
 const STATUS_PALETTE: Record<
   GlobeNodeInfo["status"],
-  { core: string; ring: string; glow: string; pill: string }
+  { core: string; ring: string; glow: string; pill: string; badge: string }
 > = {
   broken: {
     core: "#fb7185",
     ring: "rgba(251, 113, 133, 0.55)",
     glow: "rgba(251, 113, 133, 0.28)",
     pill: "border-rose-500/40 bg-rose-500/15 text-rose-200",
+    badge: "bg-rose-500/20 text-rose-300 border-rose-500/40",
   },
   recovered: {
     core: "#34d399",
     ring: "rgba(52, 211, 153, 0.55)",
     glow: "rgba(52, 211, 153, 0.28)",
     pill: "border-emerald-500/40 bg-emerald-500/15 text-emerald-200",
+    badge: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40",
   },
   archive: {
     core: "#fbbf24",
     ring: "rgba(251, 191, 36, 0.55)",
     glow: "rgba(251, 191, 36, 0.28)",
     pill: "border-amber-500/40 bg-amber-500/15 text-amber-200",
+    badge: "bg-amber-500/20 text-amber-300 border-amber-500/40",
   },
   neutral: {
     core: "#38bdf8",
     ring: "rgba(56, 189, 248, 0.45)",
     glow: "rgba(56, 189, 248, 0.22)",
     pill: "border-slate-600/60 bg-slate-800/70 text-slate-200",
+    badge: "bg-cyan-500/15 text-cyan-300 border-cyan-500/40",
   },
 };
 
@@ -175,7 +180,7 @@ export default function SignalGlobe3D({
 
       const { yaw, pitch } = rotationRef.current;
       const cx = width / 2;
-      const cy = height / 2 - 12;
+      const cy = height / 2;
       const baseRadius = Math.min(width, height) * 0.31;
       const radius = baseRadius * zoomRef.current;
 
@@ -191,8 +196,8 @@ export default function SignalGlobe3D({
         radius * 1.5
       );
       if (isRecovered) {
-        haloGrad.addColorStop(0, "rgba(16, 185, 129, 0.14)");
-        haloGrad.addColorStop(0.65, "rgba(34, 211, 238, 0.05)");
+        haloGrad.addColorStop(0, "rgba(16, 185, 129, 0.16)");
+        haloGrad.addColorStop(0.65, "rgba(34, 211, 238, 0.06)");
       } else {
         haloGrad.addColorStop(0, "rgba(34, 211, 238, 0.13)");
         haloGrad.addColorStop(0.65, "rgba(56, 189, 248, 0.04)");
@@ -201,12 +206,12 @@ export default function SignalGlobe3D({
       ctx.fillStyle = haloGrad;
       ctx.fillRect(0, 0, width, height);
 
-      // Outer confidence threshold ring (visualizes high vs low confidence orbit)
+      // Outer low-confidence orbit boundary ring
       ctx.save();
       ctx.setLineDash([4, 6]);
       ctx.beginPath();
-      ctx.arc(cx, cy, radius * 1.28, 0, Math.PI * 2);
-      ctx.strokeStyle = "rgba(148, 163, 184, 0.14)";
+      ctx.arc(cx, cy, radius * 1.32, 0, Math.PI * 2);
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.18)";
       ctx.lineWidth = 1;
       ctx.stroke();
       ctx.restore();
@@ -228,10 +233,10 @@ export default function SignalGlobe3D({
       ctx.arc(cx, cy, radius, 0, Math.PI * 2);
       ctx.fillStyle = sphereGrad;
       ctx.fill();
-      ctx.lineWidth = 1.4;
+      ctx.lineWidth = 1.5;
       ctx.strokeStyle = isRecovered
-        ? "rgba(52, 211, 153, 0.38)"
-        : "rgba(56, 189, 248, 0.3)";
+        ? "rgba(52, 211, 153, 0.45)"
+        : "rgba(56, 189, 248, 0.32)";
       ctx.stroke();
 
       // Radar pulse during active scan
@@ -331,18 +336,18 @@ export default function SignalGlobe3D({
         ctx.fill();
       }
 
-      // Project nodes with confidence-scaled radial distance
+      // Project nodes: radial orbit distance strictly encodes recovery confidence
       const projected = nodes.map((node) => {
         const base = BASE_NODE_COORDS[node.id] || { x: 0, y: 0, z: 1 };
         let radialMultiplier = 1.0;
 
         if (node.id === "candidate" && typeof node.confidence === "number") {
-          // High confidence (80-100%) sits right on the globe surface (1.02x);
-          // Low confidence (15-35%) sits far out in the outer orbit ring (1.32x).
+          // 90% confidence -> 1.03x (locked onto core surface);
+          // 25% confidence -> 1.32x (pushed out to outer low-confidence ring)
           const clamped = Math.max(10, Math.min(100, node.confidence));
-          radialMultiplier = 1.34 - (clamped / 100) * 0.32;
+          radialMultiplier = 1.36 - (clamped / 100) * 0.34;
         } else if (node.id === "archive" && node.status === "neutral") {
-          radialMultiplier = 1.16;
+          radialMultiplier = 1.18;
         }
 
         const scaledBase: Vec3 = {
@@ -389,11 +394,11 @@ export default function SignalGlobe3D({
           if (isCandidateArc) {
             const candColor = STATUS_PALETTE[item.status].core;
             ctx.strokeStyle = candColor;
-            ctx.lineWidth = isLowConfidenceCandidate ? 1.6 : 2.3;
+            ctx.lineWidth = isLowConfidenceCandidate ? 1.6 : 2.5;
             ctx.stroke();
 
             // Traveling telemetry pulse
-            const speed = isLowConfidenceCandidate ? 0.18 : 0.38;
+            const speed = isLowConfidenceCandidate ? 0.18 : 0.42;
             const t = (phase * speed) % 1;
             const invT = 1 - t;
             const px =
@@ -406,15 +411,15 @@ export default function SignalGlobe3D({
               t * t * item.sy;
 
             ctx.beginPath();
-            ctx.arc(px, py, isLowConfidenceCandidate ? 2.6 : 3.6, 0, Math.PI * 2);
+            ctx.arc(px, py, isLowConfidenceCandidate ? 2.6 : 3.8, 0, Math.PI * 2);
             ctx.fillStyle = isLowConfidenceCandidate ? "#fbbf24" : "#ffffff";
             ctx.fill();
           } else {
             ctx.strokeStyle =
               selectedNode === item.id
-                ? "rgba(56, 189, 248, 0.65)"
+                ? "rgba(56, 189, 248, 0.7)"
                 : "rgba(148, 163, 184, 0.24)";
-            ctx.lineWidth = selectedNode === item.id ? 1.7 : 1.1;
+            ctx.lineWidth = selectedNode === item.id ? 1.8 : 1.1;
             ctx.stroke();
           }
           ctx.restore();
@@ -430,7 +435,7 @@ export default function SignalGlobe3D({
         const isSelected = item.id === selectedNode || item.id === hoveredNode;
         const isKeyNode = item.id === "target" || item.id === "candidate";
         const palette = STATUS_PALETTE[item.status];
-        const nodeRadius = isSelected ? 10 : isKeyNode ? 8.5 : isFront ? 7 : 5.5;
+        const nodeRadius = isSelected ? 10.5 : isKeyNode ? 9 : isFront ? 7.5 : 6;
 
         newHits.push({
           id: item.id,
@@ -440,7 +445,7 @@ export default function SignalGlobe3D({
         });
 
         ctx.save();
-        ctx.globalAlpha = isFront ? 1 : 0.45;
+        ctx.globalAlpha = isFront ? 1 : 0.48;
 
         if (isSelected || isKeyNode) {
           const pulseR =
@@ -448,7 +453,7 @@ export default function SignalGlobe3D({
           ctx.beginPath();
           ctx.arc(item.sx, item.sy, pulseR, 0, Math.PI * 2);
           ctx.strokeStyle = palette.ring;
-          ctx.lineWidth = isSelected ? 2 : 1.3;
+          ctx.lineWidth = isSelected ? 2.2 : 1.4;
           ctx.stroke();
         }
 
@@ -486,13 +491,13 @@ export default function SignalGlobe3D({
           );
 
           ctx.fillStyle = isSelected
-            ? "rgba(15, 23, 42, 0.94)"
-            : "rgba(15, 20, 31, 0.86)";
+            ? "rgba(15, 23, 42, 0.96)"
+            : "rgba(15, 20, 31, 0.88)";
           ctx.beginPath();
           ctx.roundRect(pillX, pillY, pillW, pillH, 6);
           ctx.fill();
           ctx.lineWidth = 1;
-          ctx.strokeStyle = isSelected ? palette.core : "rgba(71, 85, 105, 0.55)";
+          ctx.strokeStyle = isSelected ? palette.core : "rgba(71, 85, 105, 0.6)";
           ctx.stroke();
 
           ctx.fillStyle = isSelected ? "#ffffff" : "#e2e8f0";
@@ -520,7 +525,7 @@ export default function SignalGlobe3D({
     const y = clientY - rect.top;
 
     let closest: ProjectedHit | null = null;
-    let minDist = 32;
+    let minDist = 34;
     for (const hit of hitTargetsRef.current) {
       const dist = Math.hypot(x - hit.x, y - hit.y);
       if (dist < minDist) {
@@ -577,18 +582,19 @@ export default function SignalGlobe3D({
 
   const activeInspectNode =
     nodes.find((n) => n.id === (hoveredNode || selectedNode)) || nodes[0];
+  const activeStyle = STATUS_PALETTE[activeInspectNode?.status || "neutral"];
 
   return (
     <div className="overflow-hidden rounded-2xl border border-slate-800 bg-[#111622]">
       {/* Globe Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-4 py-3">
         <div>
-          <div className="flex items-center gap-2 text-sm font-medium text-slate-200">
+          <div className="flex items-center gap-2 text-sm font-semibold text-white">
             <Compass className="h-4 w-4 text-cyan-400" />
             <span>3D Recovery Evidence Globe</span>
           </div>
           <p className="mt-0.5 text-xs text-slate-400">
-            Closer orbit = higher recovery confidence
+            Orbit distance = confidence · Tap any node to inspect evidence
           </p>
         </div>
 
@@ -632,7 +638,7 @@ export default function SignalGlobe3D({
         onWheel={(e) => {
           updateZoom(e.deltaY < 0 ? 0.08 : -0.08);
         }}
-        className="relative h-[330px] w-full bg-[#0D121C] sm:h-[370px]"
+        className="relative h-[300px] w-full bg-[#0D121C] sm:h-[340px]"
       >
         <canvas
           ref={canvasRef}
@@ -642,36 +648,12 @@ export default function SignalGlobe3D({
           onPointerLeave={() => setHoveredNode(null)}
           className="h-full w-full cursor-grab touch-none active:cursor-grabbing"
         />
-
-        {/* Selected / Hovered Node Evidence Overlay */}
-        {activeInspectNode && (
-          <div className="pointer-events-none absolute inset-x-3 bottom-3 flex items-center justify-between gap-3 rounded-xl border border-slate-700/80 bg-[#111622]/95 px-3.5 py-2.5 backdrop-blur-sm">
-            <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <span className="text-xs font-semibold text-cyan-300">
-                  {activeInspectNode.tag}
-                </span>
-                <span className="truncate font-mono text-xs text-white">
-                  {activeInspectNode.label}
-                </span>
-              </div>
-              {activeInspectNode.description && (
-                <p className="mt-0.5 truncate text-xs text-slate-300">
-                  {activeInspectNode.description}
-                </p>
-              )}
-            </div>
-            <span className="hidden shrink-0 text-xs text-slate-400 sm:inline">
-              Tap any node
-            </span>
-          </div>
-        )}
       </div>
 
       {/* Node Selector Pills */}
       <div className="flex flex-wrap gap-2 border-t border-slate-800 bg-[#111622] px-4 py-3">
         {nodes.map((node) => {
-          const active = node.id === selectedNode;
+          const active = node.id === (hoveredNode || selectedNode);
           const style = STATUS_PALETTE[node.status];
           return (
             <button
@@ -689,6 +671,32 @@ export default function SignalGlobe3D({
           );
         })}
       </div>
+
+      {/* Dedicated Selected Node Evidence Inspector */}
+      {activeInspectNode && (
+        <div className="border-t border-slate-800 bg-[#161D2C] p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-cyan-400" />
+              <span className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                Node Evidence Inspector
+              </span>
+            </div>
+            <span
+              className={`rounded-md border px-2.5 py-0.5 font-mono text-xs font-medium ${activeStyle.badge}`}
+            >
+              {activeInspectNode.tag}
+            </span>
+          </div>
+
+          <p className="mt-2 font-mono text-sm font-semibold text-white break-all">
+            {activeInspectNode.evidenceTitle}
+          </p>
+          <p className="mt-1 text-sm leading-relaxed text-slate-300">
+            {activeInspectNode.evidenceDetail}
+          </p>
+        </div>
+      )}
     </div>
   );
 }
