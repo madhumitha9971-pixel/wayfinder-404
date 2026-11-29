@@ -19,13 +19,16 @@ import {
   GitPullRequest,
   History,
   Loader2,
+  Lock,
   Network,
   Radio,
   RotateCcw,
   SearchCheck,
   Send,
+  ShieldAlert,
   ShieldCheck,
   Terminal,
+  Undo2,
   XCircle,
   Zap,
 } from "lucide-react";
@@ -172,6 +175,17 @@ interface GovernanceNote {
   createdAt: string;
 }
 
+type CandidateTier = {
+  label:
+    | "Verified replacement"
+    | "Probable replacement"
+    | "Weak fallback"
+    | "No suitable replacement";
+  badgeClass: string;
+  summary: string;
+  isSafeForAutoRepair: boolean;
+};
+
 function getPathname(raw: string): string {
   try {
     if (raw.startsWith("http://") || raw.startsWith("https://")) {
@@ -187,6 +201,49 @@ function getParentDirectory(pathname: string): string {
   const parts = pathname.split("/").filter(Boolean);
   if (parts.length <= 1) return "/";
   return `/${parts.slice(0, -1).join("/")}`;
+}
+
+function classifyCandidate(
+  cand: DiscoveredCandidate,
+  parentPath: string
+): CandidateTier {
+  if (!cand.isDestinationHealthy || cand.recoveryConfidence < 20) {
+    return {
+      label: "No suitable replacement",
+      badgeClass: "border-rose-500/40 bg-rose-500/15 text-rose-300",
+      summary:
+        "Destination is unhealthy or lacks meaningful structural alignment.",
+      isSafeForAutoRepair: false,
+    };
+  }
+
+  if (cand.isWeakFallback || cand.recoveryConfidence < 52) {
+    return {
+      label: "Weak fallback",
+      badgeClass: "border-amber-500/40 bg-amber-500/15 text-amber-300",
+      summary:
+        cand.path === "/"
+          ? "Generic homepage fallback only; no matching slug or parent folder."
+          : "Low recovery confidence; requires manual review before redirecting.",
+      isSafeForAutoRepair: false,
+    };
+  }
+
+  if (cand.recoveryConfidence >= 74) {
+    return {
+      label: "Verified replacement",
+      badgeClass: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
+      summary: `Strong slug and directory match under ${parentPath} with live HTTP 200 health.`,
+      isSafeForAutoRepair: true,
+    };
+  }
+
+  return {
+    label: "Probable replacement",
+    badgeClass: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
+    summary: `Healthy destination sharing structural signals with ${parentPath}.`,
+    isSafeForAutoRepair: true,
+  };
 }
 
 export default function SignalWorldLab({
@@ -207,11 +264,12 @@ export default function SignalWorldLab({
 
   const [inputUrl, setInputUrl] = useState(resolvedStartTarget);
   const [activeTarget, setActiveTarget] = useState(resolvedStartTarget);
+  const [showRawDiagnosis, setShowRawDiagnosis] = useState<boolean>(false);
   const [showTechnicalDetails, setShowTechnicalDetails] =
     useState<boolean>(false);
   const [activeTab, setActiveTab] = useState<
-    "evidence" | "autopsy" | "timetravel" | "scanner" | "audit"
-  >("evidence");
+    "autopsy" | "timetravel" | "scanner" | "audit"
+  >("autopsy");
 
   const [investigating, setInvestigating] = useState<boolean>(true);
   const [probeError, setProbeError] = useState<string | null>(null);
@@ -277,7 +335,7 @@ export default function SignalWorldLab({
         isWeakFallback: true,
         source: "root-fallback",
         liveTitle: null,
-        evidenceReasons: ["Alternative homepage fallback only"],
+        evidenceReasons: ["Homepage fallback only (no close sibling slug)"],
       },
     ];
   }, [probe]);
@@ -287,6 +345,11 @@ export default function SignalWorldLab({
       candidates.find((c) => c.path === selectedCandidatePath) || candidates[0]
     );
   }, [candidates, selectedCandidatePath]);
+
+  const activeCandidateTier = useMemo(
+    () => classifyCandidate(activeCandidate, parentPath),
+    [activeCandidate, parentPath]
+  );
 
   const resetSimulator = useCallback(() => {
     setApprovalStatus("pending");
@@ -403,7 +466,7 @@ export default function SignalWorldLab({
             isWeakFallback: true,
             source: "root-fallback",
             liveTitle: null,
-            evidenceReasons: ["Alternative homepage fallback only"],
+            evidenceReasons: ["Homepage fallback only (no close sibling slug)"],
           },
         ],
         siteAudit: [],
@@ -533,39 +596,71 @@ export default function SignalWorldLab({
     probe?.pageClassification === "active-200";
 
   const diagnosisHeadline = useMemo(() => {
-    if (investigating) return "Scanning link...";
-    if (approvalStatus === "verified-passed") return "Link repaired and verified";
+    if (investigating) return "Scanning endpoint...";
+    if (approvalStatus === "verified-passed")
+      return "Repaired & verified (HTTP 308 → 200 OK)";
     switch (probe?.pageClassification) {
       case "healthy-redirect":
-        return "Redirect detected";
+        return `Active redirect (${probe.redirectChainLength} hop → HTTP ${probe.finalDestinationStatus} OK)`;
       case "broken-redirect":
-        return "Broken redirect chain";
+        return `Broken redirect (${probe.redirectChainLength} hop → HTTP ${probe.finalDestinationStatus})`;
       case "redirect-loop":
         return "Redirect loop detected";
       case "hard-404":
-        return "Broken link detected";
+        return "Broken link (HTTP 404 Not Found)";
       case "soft-404":
-        return "Missing content detected";
+        return "Missing page content (Soft 404)";
       case "active-200":
-        return "Healthy page active";
+        return "Healthy endpoint (HTTP 200 OK)";
       default:
         return "Endpoint unreachable";
     }
-  }, [investigating, approvalStatus, probe?.pageClassification]);
+  }, [investigating, approvalStatus, probe]);
+
+  const recoveryStateBadge = useMemo(() => {
+    if (investigating) {
+      return {
+        label: "Scanning",
+        classes: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
+      };
+    }
+    if (isHealthyRouteOrRedirect) {
+      return {
+        label: "Verified Healthy",
+        classes: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
+      };
+    }
+    if (activeCandidateTier.isSafeForAutoRepair) {
+      return {
+        label: "Ready to Repair",
+        classes: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
+      };
+    }
+    return {
+      label: "Unsafe Fallback · Blocked",
+      classes: "border-amber-500/40 bg-amber-500/15 text-amber-300",
+    };
+  }, [investigating, isHealthyRouteOrRedirect, activeCandidateTier]);
 
   const globeNodes: GlobeNodeInfo[] = useMemo(
     () => [
       {
         id: "target",
         label: pathname,
-        tag: `Target (${statusCode})`,
+        tag: isHealthyRouteOrRedirect
+          ? `Repaired (${statusCode})`
+          : `Broken (${statusCode})`,
+        description: `Original URL returned HTTP ${statusCode} (${
+          probe?.statusText || "Not Found"
+        }).`,
         status: isHealthyRouteOrRedirect ? "recovered" : "broken",
       },
       {
         id: "parent",
         label: parentPath,
         tag: "Parent Folder",
-        status: "recovered",
+        description: `Parent directory "${parentPath}" searched for valid sibling pages.`,
+        status: "neutral",
       },
       {
         id: "candidate",
@@ -576,15 +671,16 @@ export default function SignalWorldLab({
         tag:
           probe && probe.redirectChainLength > 0
             ? `Final (${probe.finalDestinationStatus})`
-            : `Match (${activeCandidate.recoveryConfidence}%)`,
+            : `${activeCandidate.recoveryConfidence}% Match`,
+        description: `${activeCandidateTier.label}: ${activeCandidateTier.summary}`,
         status:
           probe && probe.redirectChainLength > 0
             ? probe.isFinalDestinationHealthy
               ? "recovered"
               : "broken"
-            : activeCandidate.isWeakFallback
-            ? "neutral"
-            : "recovered",
+            : activeCandidateTier.isSafeForAutoRepair
+            ? "recovered"
+            : "archive",
       },
       {
         id: "redirect",
@@ -593,126 +689,50 @@ export default function SignalWorldLab({
             ? `308 → ${verificationReport.destinationPath}`
             : probe?.redirectTo
             ? `→ ${probe.redirectTo}`
-            : "No Redirect",
+            : "Awaiting Fix",
         tag: `Redirect (${probe?.redirectChainLength ?? 0} hop)`,
+        description:
+          probe && probe.redirectChainLength > 0
+            ? `Verified redirect chain of ${probe.redirectChainLength} hop(s).`
+            : "No server redirect active until verified repair is applied.",
         status:
           approvalStatus === "verified-passed" ||
           probe?.pageClassification === "healthy-redirect"
             ? "recovered"
-            : probe?.redirectTo
-            ? "archive"
             : "neutral",
       },
       {
         id: "archive",
         label: probe?.archive.available
-          ? `Wayback (${probe.archive.snapshots.length})`
-          : "Related Pages",
-        tag: "History",
+          ? `${probe.archive.snapshots.length} Snapshot(s)`
+          : "0 Captures",
+        tag: "Archive History",
+        description: probe?.archive.available
+          ? `Wayback captures found (${probe.archive.firstDate} to ${probe.archive.closestDate}).`
+          : "No Wayback Machine archive snapshots exist for this URL.",
         status: probe?.archive.available ? "archive" : "neutral",
       },
     ],
     [
       pathname,
-      statusCode,
       isHealthyRouteOrRedirect,
-      parentPath,
+      statusCode,
       probe,
+      parentPath,
       activeCandidate,
+      activeCandidateTier,
       approvalStatus,
       verificationReport,
     ]
   );
 
-  const nodeEvidenceMap: Record<
-    NodeKey,
-    {
-      title: string;
-      badge: string;
-      detail: string;
-      linkHref?: string;
-      linkText?: string;
-    }
-  > = {
-    target: {
-      title: `Broken URL: ${pathname}`,
-      badge: "DIAGNOSIS",
-      detail: `Server returned HTTP ${statusCode} (${
-        probe?.statusText || "Not Found"
-      }) in ${
-        probe && probe.latencyMs > 0 ? `${probe.latencyMs} ms` : "Not measured"
-      }.`,
-      linkHref: isHealthyRouteOrRedirect ? pathname : undefined,
-      linkText: isHealthyRouteOrRedirect ? "Open Live URL" : undefined,
-    },
-    parent: {
-      title: `Parent Folder: ${parentPath}`,
-      badge: "SITE STRUCTURE",
-      detail:
-        "Parent folder extracted from the URL path to discover healthy sibling pages.",
-      linkHref: parentPath,
-      linkText: "Open Parent Folder",
-    },
-    candidate: {
-      title:
-        probe && probe.redirectChainLength > 0
-          ? `Final Destination: ${probe.finalDestinationPath}`
-          : `Selected Replacement: ${activeCandidate.path}`,
-      badge: activeCandidate.isWeakFallback ? "WEAK MATCH" : "BEST MATCH",
-      detail:
-        probe && probe.redirectChainLength > 0
-          ? `Final page returned HTTP ${probe.finalDestinationStatus} (${probe.finalDestinationStatusText}).`
-          : `${activeCandidate.pathSimilarity}% URL similarity · ${activeCandidate.recoveryConfidence}% confidence.`,
-      linkHref:
-        probe && probe.redirectChainLength > 0
-          ? probe.finalDestinationPath
-          : activeCandidate.path,
-      linkText: "Preview Destination",
-    },
-    redirect: {
-      title:
-        probe && probe.redirectChainLength > 0
-          ? `Redirect Analysis (${probe.redirectChainLength} hop)`
-          : approvalStatus === "verified-passed" && verificationReport
-          ? `Active Fix: ${verificationReport.chainSummary}`
-          : "No Active Redirect",
-      badge: "REDIRECT ANALYSIS",
-      detail:
-        probe && probe.redirectChainLength > 0
-          ? probe.redirectChain
-              .map((h) => `${h.pathname} (${h.status})`)
-              .join(" → ")
-          : "Click Apply & Verify Fix below to activate and test a live redirect.",
-      linkHref:
-        (probe && probe.redirectChainLength > 0) ||
-        approvalStatus === "verified-passed"
-          ? pathname
-          : undefined,
-      linkText:
-        (probe && probe.redirectChainLength > 0) ||
-        approvalStatus === "verified-passed"
-          ? "Test Repaired Link"
-          : undefined,
-    },
-    archive: {
-      title: probe?.archive.available
-        ? `${probe.archive.snapshots.length} Archive Capture(s) Found`
-        : "Related Pages Found",
-      badge: "RECOVERY HISTORY",
-      detail: probe?.archive.available
-        ? `Archived between ${probe.archive.firstDate} and ${probe.archive.closestDate}.`
-        : "0 Wayback snapshots for this URL; ranked using live site links and sitemap structure.",
-      linkHref: probe?.archive.url ?? undefined,
-      linkText: probe?.archive.url ? "View Archive Snapshot" : undefined,
-    },
-  };
-
-  const activeEvidence = nodeEvidenceMap[selectedNode];
-
   const handleSubmitUrl = (e: FormEvent) => {
     e.preventDefault();
     const trimmed = inputUrl.trim();
-    if (!trimmed) return;
+    if (!trimmed) {
+      setProbeError("Please enter a route path (e.g. /products/smart-watcch) or full URL.");
+      return;
+    }
     setActiveTarget(trimmed);
     setSelectedNode("target");
     executeAutonomousPipeline(trimmed);
@@ -731,7 +751,7 @@ export default function SignalWorldLab({
   };
 
   const handleRunVerifiedRepairSimulator = async () => {
-    if (activeCandidate.isWeakFallback && !allowWeakOverride) {
+    if (!activeCandidateTier.isSafeForAutoRepair && !allowWeakOverride) {
       return;
     }
 
@@ -1033,580 +1053,271 @@ location = ${pathname} {
     [probe]
   );
 
-  const isRepairBlockedByWeakMatch =
-    activeCandidate.isWeakFallback && !allowWeakOverride;
-
-  const hasReliableReplacement =
-    !activeCandidate.isWeakFallback ||
-    approvalStatus === "verified-passed" ||
-    (probe && probe.redirectChainLength > 0 && probe.isFinalDestinationHealthy);
+  const isRepairLocked =
+    !activeCandidateTier.isSafeForAutoRepair && !allowWeakOverride;
 
   return (
-    <div className="mx-auto min-h-screen max-w-6xl space-y-6 px-4 py-6 sm:px-8">
-      {/* Top Navigation */}
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E2430] pb-4">
-        <div className="flex flex-wrap items-center gap-3">
+    <div className="min-h-screen overflow-x-hidden bg-[#0B0E14] text-slate-100">
+      <div className="mx-auto max-w-6xl space-y-6 px-4 py-6 sm:px-8">
+        {/* Top Bar */}
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/90 pb-4">
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={() => router.push("/")}
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-800 bg-[#111622] px-4 py-2 text-sm font-medium text-slate-200 transition hover:border-cyan-400/50 hover:text-white"
+            >
+              <ArrowLeft className="h-4 w-4" />
+              Home
+            </button>
+
+            <span className="font-mono text-base font-bold tracking-widest text-white">
+              WAYFINDER
+            </span>
+
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-300">
+              <Radio className="h-3.5 w-3.5 animate-pulse" />
+              System operational · {realtimePeers} live
+            </span>
+          </div>
+
           <button
             type="button"
-            onClick={() => router.push("/")}
-            className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-[#1E2430] bg-[#0E121A] px-3.5 py-2 text-sm text-zinc-200 transition hover:border-cyan-500/40"
+            onClick={handleDownloadVercelPatch}
+            className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-800 bg-[#111622] px-4 py-2 text-sm font-medium text-slate-200 transition hover:border-cyan-400/50 hover:text-cyan-300"
           >
-            <ArrowLeft className="h-4 w-4" />
-            Home
+            <Download className="h-4 w-4" />
+            Export Patch
           </button>
+        </header>
 
-          <span className="font-mono text-base font-bold tracking-widest text-white">
-            WAYFINDER
-          </span>
-
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-300">
-            <Radio className="h-3.5 w-3.5 animate-pulse" />
-            System operational · {realtimePeers} live
-          </span>
-        </div>
-
-        <button
-          type="button"
-          onClick={handleDownloadVercelPatch}
-          className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-[#1E2430] bg-[#0E121A] px-4 py-2 text-sm text-zinc-200 transition hover:border-cyan-500/40 hover:text-cyan-300"
-        >
-          <Download className="h-4 w-4" />
-          Export Patch
-        </button>
-      </header>
-
-      {/* Hero Title + Search Bar */}
-      <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-end">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight text-white sm:text-3xl">
-            Find. Recover. Navigate.
-          </h1>
-          <p className="mt-1 text-sm text-zinc-400 sm:text-[15px]">
-            Intelligent broken-link detection and recovery.
-          </p>
-        </div>
-
-        <form
-          onSubmit={handleSubmitUrl}
-          className="flex w-full flex-col gap-2 sm:flex-row lg:w-auto lg:min-w-[460px]"
-        >
-          <div className="flex min-h-[46px] flex-1 items-center gap-2.5 rounded-xl border border-[#1E2430] bg-[#0E121A] px-4 py-2">
-            <Terminal className="h-4 w-4 shrink-0 text-cyan-400" />
-            <input
-              type="text"
-              value={inputUrl}
-              onChange={(e) => setInputUrl(e.target.value)}
-              placeholder="/products/smart-watcch or https://..."
-              className="w-full bg-transparent font-mono text-sm text-white placeholder-zinc-500 focus:outline-none"
-            />
-          </div>
-          <button
-            type="submit"
-            disabled={investigating}
-            className="min-h-[46px] rounded-xl bg-cyan-400 px-5 py-2 text-sm font-semibold text-zinc-950 transition hover:bg-cyan-300 disabled:opacity-50"
-          >
-            {investigating ? "Scanning..." : "Scan URL"}
-          </button>
-        </form>
-      </div>
-
-      {/* Quick Demo Presets */}
-      <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
-        <span>Try an example:</span>
-        <button
-          type="button"
-          onClick={() => {
-            const demo = "/products/smart-watcch";
-            setInputUrl(demo);
-            setActiveTarget(demo);
-            executeAutonomousPipeline(demo);
-          }}
-          className="rounded-lg border border-[#1E2430] bg-[#0E121A] px-3 py-1.5 font-mono text-cyan-300 transition hover:border-cyan-500/40"
-        >
-          /products/smart-watcch (Broken 404)
-        </button>
-        <button
-          type="button"
-          onClick={() => {
-            const demo = "https://reactjs.org/docs/hooks-intro.html";
-            setInputUrl(demo);
-            setActiveTarget(demo);
-            executeAutonomousPipeline(demo);
-          }}
-          className="rounded-lg border border-[#1E2430] bg-[#0E121A] px-3 py-1.5 font-mono text-amber-300 transition hover:border-amber-500/40"
-        >
-          Archive Snapshot Demo
-        </button>
-      </div>
-
-      {probeError && (
-        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm text-amber-200">
-          {probeError}
-        </div>
-      )}
-
-      {/* Main Split: 3D Globe + 01–04 Guided Workflow */}
-      <div className="grid gap-6 lg:grid-cols-12">
-        {/* Left: 3D Globe + Selected Node Summary */}
-        <div className="space-y-4 lg:col-span-6">
-          <SignalGlobe3D
-            nodes={globeNodes}
-            selectedNode={selectedNode}
-            onSelectNode={(id) => setSelectedNode(id)}
-            investigating={investigating}
-            isRecovered={isHealthyRouteOrRedirect}
-          />
-
-          <div className="flex flex-col justify-between gap-3 rounded-2xl border border-[#1E2430] bg-[#0E121A] p-5 sm:flex-row sm:items-center">
-            <div className="space-y-1">
-              <span className="inline-block rounded bg-cyan-500/15 px-2.5 py-0.5 font-mono text-xs text-cyan-300">
-                {activeEvidence.badge}
-              </span>
-              <h3 className="text-base font-semibold text-white">
-                {activeEvidence.title}
-              </h3>
-              <p className="text-sm leading-relaxed text-zinc-300">
-                {activeEvidence.detail}
+        {/* Hero & Primary URL Command Bar */}
+        <div className="rounded-2xl border border-slate-800 bg-[#111622] p-5 sm:p-6">
+          <div className="flex flex-col justify-between gap-5 lg:flex-row lg:items-center">
+            <div className="max-w-xl">
+              <h1 className="text-2xl font-bold tracking-tight text-white sm:text-3xl">
+                Find. Recover. Navigate.
+              </h1>
+              <p className="mt-1.5 text-sm leading-relaxed text-slate-300 sm:text-base">
+                Autonomous broken-link diagnosis, evidence-based route
+                discovery, and safety-verified edge recovery.
               </p>
             </div>
 
-            {activeEvidence.linkHref && activeEvidence.linkText && (
-              <a
-                href={activeEvidence.linkHref}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex min-h-[42px] shrink-0 items-center justify-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/15 px-4 py-2 text-sm font-medium text-cyan-200 transition hover:bg-cyan-500/25"
+            <form
+              onSubmit={handleSubmitUrl}
+              className="flex w-full flex-col gap-2.5 sm:flex-row lg:w-auto lg:min-w-[470px]"
+            >
+              <div className="flex min-h-[48px] flex-1 items-center gap-2.5 rounded-xl border border-slate-700 bg-[#0B0E14] px-4 py-2.5 focus-within:border-cyan-400">
+                <Terminal className="h-4 w-4 shrink-0 text-cyan-400" />
+                <input
+                  type="text"
+                  value={inputUrl}
+                  onChange={(e) => setInputUrl(e.target.value)}
+                  placeholder="Enter broken path or URL (e.g. /products/smart-watcch)"
+                  className="min-w-0 flex-1 bg-transparent font-mono text-sm text-white placeholder-slate-500 focus:outline-none"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={investigating}
+                className="min-h-[48px] shrink-0 rounded-xl bg-cyan-400 px-6 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-cyan-300 disabled:opacity-50"
               >
-                {activeEvidence.linkText}
-                <ArrowUpRight className="h-4 w-4" />
-              </a>
-            )}
+                {investigating ? "Scanning..." : "Scan URL"}
+              </button>
+            </form>
+          </div>
+
+          {/* Interactive Judge Demo Presets */}
+          <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-slate-800/80 pt-4 text-xs sm:text-sm">
+            <span className="text-slate-400">Test scenarios:</span>
+            <button
+              type="button"
+              onClick={() => {
+                const demo = "/products/smart-watcch";
+                setInputUrl(demo);
+                setActiveTarget(demo);
+                executeAutonomousPipeline(demo);
+              }}
+              className="min-h-[38px] rounded-xl border border-slate-700/80 bg-[#161D2C] px-3 py-1.5 font-mono text-xs text-cyan-300 transition hover:border-cyan-400/50"
+            >
+              1. Typo 404 (/products/smart-watcch)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const demo = "/archive/missing-resource";
+                setInputUrl(demo);
+                setActiveTarget(demo);
+                executeAutonomousPipeline(demo);
+              }}
+              className="min-h-[38px] rounded-xl border border-slate-700/80 bg-[#161D2C] px-3 py-1.5 font-mono text-xs text-amber-300 transition hover:border-amber-400/50"
+            >
+              2. Weak Fallback Safety Test
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const demo = "https://reactjs.org/docs/hooks-intro.html";
+                setInputUrl(demo);
+                setActiveTarget(demo);
+                executeAutonomousPipeline(demo);
+              }}
+              className="min-h-[38px] rounded-xl border border-slate-700/80 bg-[#161D2C] px-3 py-1.5 font-mono text-xs text-slate-200 transition hover:border-slate-500"
+            >
+              3. Archive Snapshot Demo
+            </button>
           </div>
         </div>
 
-        {/* Right: 01 Diagnosis -> 02 Recovery Result -> 03 Replacements -> 04 Repair */}
-        <div className="space-y-5 lg:col-span-6">
-          {/* 01 — Link diagnosis & 02 — Recovery result */}
-          <div className="grid gap-4 sm:grid-cols-2">
-            {/* 01 — Link diagnosis */}
-            <section className="rounded-2xl border border-[#1E2430] bg-[#0E121A] p-5">
-              <span className="font-mono text-xs uppercase tracking-wider text-zinc-400">
-                01 — Link diagnosis
-              </span>
-              <p className="mt-2 font-mono text-xs text-zinc-400">BROKEN URL</p>
-              <p className="mt-0.5 break-all font-mono text-sm font-semibold text-white">
-                {pathname}
-              </p>
+        {probeError && (
+          <div className="flex items-center gap-3 rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-200">
+            <AlertTriangle className="h-5 w-5 shrink-0 text-rose-400" />
+            <span>{probeError}</span>
+          </div>
+        )}
 
-              <div className="mt-4 flex items-center justify-between border-t border-[#1E2430] pt-3">
+        {/* Main Workspace Split */}
+        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+          {/* Left Column: Interactive 3D Globe */}
+          <div className="min-w-0 lg:col-span-6">
+            <SignalGlobe3D
+              nodes={globeNodes}
+              selectedNode={selectedNode}
+              onSelectNode={(id) => setSelectedNode(id)}
+              investigating={investigating}
+              isRecovered={isHealthyRouteOrRedirect}
+            />
+          </div>
+
+          {/* Right Column: Unified 01 Diagnosis -> 02 Candidates -> 03 Repair Safety */}
+          <div className="min-w-0 space-y-5 lg:col-span-6">
+            {/* 01 — Unified Link Diagnosis & Recovery Status */}
+            <section className="rounded-2xl border border-slate-800 bg-[#111622] p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-base font-semibold text-white sm:text-lg">
+                  01 — Link Diagnosis
+                </h2>
                 <span
-                  className={`text-sm font-medium ${
+                  className={`rounded-full border px-3 py-1 text-xs font-semibold ${recoveryStateBadge.classes}`}
+                >
+                  {recoveryStateBadge.label}
+                </span>
+              </div>
+
+              <div className="mt-3 rounded-xl border border-slate-800 bg-[#161D2C] p-4">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <span className="break-all font-mono text-sm font-semibold text-white sm:text-base">
+                    {pathname}
+                  </span>
+                  <span className="font-mono text-xs text-slate-400">
+                    {probe && probe.latencyMs > 0
+                      ? `${probe.latencyMs} ms`
+                      : "Not measured"}
+                  </span>
+                </div>
+
+                <p
+                  className={`mt-1.5 text-sm font-medium ${
                     isHealthyRouteOrRedirect
                       ? "text-emerald-300"
-                      : "text-rose-400"
+                      : statusCode >= 400
+                      ? "text-rose-400"
+                      : "text-amber-300"
                   }`}
                 >
                   {diagnosisHeadline}
-                </span>
-                <span className="font-mono text-xs text-zinc-400">
-                  {probe && probe.latencyMs > 0
-                    ? `${probe.latencyMs} ms`
-                    : "Not measured"}
-                </span>
-              </div>
-            </section>
-
-            {/* 02 — Recovery result */}
-            <section className="rounded-2xl border border-[#1E2430] bg-[#0E121A] p-5">
-              <span className="font-mono text-xs uppercase tracking-wider text-zinc-400">
-                02 — Recovery result
-              </span>
-
-              {hasReliableReplacement ? (
-                <>
-                  <p className="mt-2 text-sm font-medium text-emerald-300">
-                    Healthy destination found
-                  </p>
-                  <p className="mt-0.5 text-xl font-bold text-white">
-                    HTTP{" "}
-                    {probe && probe.redirectChainLength > 0
-                      ? probe.finalDestinationStatus
-                      : activeCandidate.destinationStatus || 200}{" "}
-                    OK
-                  </p>
-                  <p className="mt-3 border-t border-[#1E2430] pt-3 font-mono text-xs text-zinc-300">
-                    Chain:{" "}
-                    {probe && probe.redirectChainLength > 0
-                      ? `${probe.redirectChainLength} hop`
-                      : "Ready (1 hop)"}{" "}
-                    · Dest:{" "}
-                    <span className="text-white">
-                      {probe && probe.redirectChainLength > 0
-                        ? probe.finalDestinationPath
-                        : activeCandidate.path}
-                    </span>
-                  </p>
-                </>
-              ) : (
-                <>
-                  <p className="mt-2 text-sm font-medium text-amber-300">
-                    No verified match found
-                  </p>
-                  <p className="mt-0.5 text-lg font-bold text-white">
-                    Weak Fallback Only
-                  </p>
-                  <p className="mt-3 border-t border-[#1E2430] pt-3 text-xs text-zinc-400">
-                    Only the homepage (<code>/</code>) responded; auto-repair is
-                    paused to prevent false redirects.
-                  </p>
-                </>
-              )}
-            </section>
-          </div>
-
-          {/* Active Redirect Chain Banner (only shown when HTTP 301/302/307/308 is active) */}
-          {probe && probe.redirectChainLength > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-cyan-500/30 bg-[#0E121A] px-5 py-3.5 text-sm">
-              <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-zinc-200">
-                <span className="font-semibold text-cyan-300">
-                  Redirect Analysis:
-                </span>
-                {probe.redirectChain.map((hop, idx) => (
-                  <React.Fragment key={`${hop.hop}-${hop.pathname}`}>
-                    <span>
-                      {hop.pathname} ({hop.status})
-                    </span>
-                    {idx < probe.redirectChain.length - 1 && (
-                      <ArrowRight className="h-3.5 w-3.5 text-zinc-500" />
-                    )}
-                  </React.Fragment>
-                ))}
-              </div>
-
-              {probe.isInternal && (
-                <button
-                  type="button"
-                  onClick={handleResetActiveEdgeRule}
-                  disabled={resettingRule}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-[#080A0F] px-3 py-1.5 text-xs text-zinc-300 transition hover:border-amber-400 hover:text-amber-300"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  {resettingRule ? "Resetting..." : "Reset Fix"}
-                </button>
-              )}
-            </div>
-          )}
-
-          {/* 03 — Recommended replacements */}
-          <section className="space-y-3 rounded-2xl border border-[#1E2430] bg-[#0E121A] p-5">
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-semibold text-white sm:text-lg">
-                03 — Recommended replacements
-              </h2>
-              <span className="text-xs text-zinc-400">
-                Route Match &amp; Confidence
-              </span>
-            </div>
-
-            <div className="space-y-2.5">
-              {candidates.slice(0, 3).map((cand, idx) => {
-                const isSelected = cand.path === activeCandidate.path;
-                return (
-                  <button
-                    key={cand.path}
-                    type="button"
-                    onClick={() => {
-                      setSelectedCandidatePath(cand.path);
-                      setAllowWeakOverride(false);
-                      resetSimulator();
-                    }}
-                    className={`flex w-full items-center justify-between gap-3 rounded-xl border px-4 py-3.5 text-left transition ${
-                      isSelected
-                        ? "border-cyan-400 bg-cyan-500/10"
-                        : "border-[#1E2430] bg-[#080A0F] hover:border-zinc-700"
-                    }`}
-                  >
-                    <div>
-                      <div className="flex items-center gap-2.5">
-                        <span className="font-mono text-sm text-zinc-400">
-                          0{idx + 1}.
-                        </span>
-                        <span className="font-mono text-sm font-semibold text-white">
-                          {cand.path}
-                        </span>
-                        <span
-                          className={`rounded-md px-2 py-0.5 text-xs font-medium ${
-                            cand.isWeakFallback
-                              ? "bg-amber-500/15 text-amber-300"
-                              : "bg-emerald-500/15 text-emerald-300"
-                          }`}
-                        >
-                          {cand.isWeakFallback
-                            ? "Alternative Homepage"
-                            : idx === 0
-                            ? "Best match"
-                            : "Related route"}
-                        </span>
-                      </div>
-                      <p className="mt-1 pl-7 text-xs text-zinc-400 sm:text-sm">
-                        {cand.pathSimilarity}% URL similarity ·{" "}
-                        {cand.recoveryConfidence}% confidence
-                      </p>
-                    </div>
-
-                    <span
-                      className={`h-4 w-4 shrink-0 rounded-full border ${
-                        isSelected
-                          ? "border-cyan-400 bg-cyan-400"
-                          : "border-zinc-600"
-                      }`}
-                    />
-                  </button>
-                );
-              })}
-            </div>
-          </section>
-
-          {/* 04 — Repair configuration */}
-          <section className="space-y-4 rounded-2xl border border-[#1E2430] bg-[#0E121A] p-5">
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-semibold text-white sm:text-lg">
-                04 — Repair configuration
-              </h2>
-              <span className="text-xs text-zinc-400">
-                5 verification checks
-              </span>
-            </div>
-
-            {activeCandidate.isWeakFallback && (
-              <div className="space-y-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-sm text-amber-200">
-                <div className="flex items-start gap-2.5">
-                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-                  <span>
-                    <code>/</code> is an Alternative Homepage with low
-                    confidence ({activeCandidate.recoveryConfidence}%). It is
-                    blocked from automatic repair so weak fallbacks are not
-                    mistaken for verified recoveries.
-                  </span>
-                </div>
-                <label className="flex cursor-pointer items-center gap-2 pl-6 text-xs text-amber-300">
-                  <input
-                    type="checkbox"
-                    checked={allowWeakOverride}
-                    onChange={(e) => setAllowWeakOverride(e.target.checked)}
-                    className="h-4 w-4 accent-amber-400"
-                  />
-                  Enable manual override to test homepage redirect
-                </label>
-              </div>
-            )}
-
-            {/* Compact 5-step status pills */}
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-              {simulatorChecks.map((chk) => (
-                <div
-                  key={chk.label}
-                  className="flex items-center justify-between rounded-xl border border-[#1E2430] bg-[#080A0F] px-3.5 py-2.5 text-xs sm:text-sm"
-                >
-                  <span className="text-zinc-200">{chk.label}</span>
-                  <span
-                    className={`font-mono text-xs font-semibold ${
-                      chk.status === "pass"
-                        ? "text-emerald-400"
-                        : chk.status === "fail"
-                        ? "text-rose-400"
-                        : "text-zinc-500"
-                    }`}
-                  >
-                    {chk.status === "pass"
-                      ? "PASS"
-                      : chk.status === "fail"
-                      ? "FAIL"
-                      : "READY"}
-                  </span>
-                </div>
-              ))}
-            </div>
-
-            <div className="flex flex-col gap-2.5 sm:flex-row">
-              <button
-                type="button"
-                onClick={handleRunVerifiedRepairSimulator}
-                disabled={
-                  approvalStatus === "simulating" || isRepairBlockedByWeakMatch
-                }
-                className={`inline-flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold transition disabled:cursor-not-allowed disabled:opacity-45 ${
-                  approvalStatus === "verified-passed"
-                    ? "bg-emerald-500 text-zinc-950"
-                    : "bg-cyan-400 text-zinc-950 hover:bg-cyan-300"
-                }`}
-              >
-                {approvalStatus === "simulating" ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : approvalStatus === "verified-passed" ? (
-                  <Zap className="h-4 w-4" />
-                ) : (
-                  <ShieldCheck className="h-4 w-4" />
-                )}
-                {approvalStatus === "verified-passed"
-                  ? "Fix Applied & Verified"
-                  : "Apply & Verify Fix"}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setApprovalStatus("rejected")}
-                className={`inline-flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border px-4 py-3 text-sm transition ${
-                  approvalStatus === "rejected"
-                    ? "border-rose-500/50 bg-rose-500/15 text-rose-300"
-                    : "border-[#1E2430] bg-[#080A0F] text-zinc-300 hover:text-white"
-                }`}
-              >
-                <XCircle className="h-4 w-4" />
-                Dismiss
-              </button>
-            </div>
-
-            {/* Verified Post-Repair Report */}
-            {verificationReport && (
-              <div className="space-y-3 rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-4 text-sm">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-300">
-                    <FileCheck2 className="h-4 w-4" />
-                    Repair Verification Report
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleCopyVerificationReport}
-                    className="rounded-lg border border-emerald-400/40 bg-[#080A0F] px-3 py-1 text-xs text-emerald-200 hover:bg-emerald-500/20"
-                  >
-                    {copiedReport ? "Copied" : "Copy Report"}
-                  </button>
-                </div>
-
-                <p className="font-mono text-xs text-zinc-200 sm:text-sm">
-                  {verificationReport.chainSummary} ·{" "}
-                  {verificationReport.totalLatencyMs} ms
                 </p>
 
-                {probe?.isInternal && (
-                  <a
-                    href={pathname}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 transition hover:bg-emerald-400"
-                  >
-                    Test Repaired Link in New Tab
-                    <ExternalLink className="h-4 w-4" />
-                  </a>
+                {/* Redirect Chain Summary if active */}
+                {probe && probe.redirectChainLength > 0 && (
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-700/70 pt-3">
+                    <div className="flex flex-wrap items-center gap-1.5 font-mono text-xs text-slate-200">
+                      {probe.redirectChain.map((hop, idx) => (
+                        <React.Fragment key={`${hop.hop}-${hop.pathname}`}>
+                          <span>
+                            {hop.pathname} ({hop.status})
+                          </span>
+                          {idx < probe.redirectChain.length - 1 && (
+                            <ArrowRight className="h-3.5 w-3.5 text-slate-500" />
+                          )}
+                        </React.Fragment>
+                      ))}
+                    </div>
+
+                    {probe.isInternal && (
+                      <button
+                        type="button"
+                        onClick={handleResetActiveEdgeRule}
+                        disabled={resettingRule}
+                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-700 bg-[#111622] px-3 py-1 text-xs font-medium text-slate-200 transition hover:border-amber-400 hover:text-amber-300"
+                      >
+                        <Undo2 className="h-3.5 w-3.5" />
+                        {resettingRule ? "Rolling back..." : "Undo Fix"}
+                      </button>
+                    )}
+                  </div>
                 )}
+
+                {/* Optional Technical Details Toggle */}
+                <div className="mt-3 border-t border-slate-700/70 pt-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowRawDiagnosis((prev) => !prev)}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-slate-400 transition hover:text-cyan-300"
+                  >
+                    {showRawDiagnosis
+                      ? "Hide HTTP details"
+                      : "Show HTTP details"}
+                    {showRawDiagnosis ? (
+                      <ChevronUp className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+
+                  {showRawDiagnosis && (
+                    <div className="mt-2.5 grid grid-cols-2 gap-2 font-mono text-xs text-slate-300">
+                      <div>
+                        <span className="text-slate-500">HTTP Status: </span>
+                        {statusCode} {probe?.statusText}
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Parent Folder: </span>
+                        {parentPath}
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Final Dest: </span>
+                        {probe?.finalDestinationPath || pathname}
+                      </div>
+                      <div>
+                        <span className="text-slate-500">Dest Health: </span>
+                        {probe?.isFinalDestinationHealthy
+                          ? "Healthy (200)"
+                          : "Unhealthy"}
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
-            )}
-          </section>
-        </div>
-      </div>
+            </section>
 
-      {/* 05 — Technical evidence (Expandable Progressive Disclosure) */}
-      <section className="rounded-2xl border border-[#1E2430] bg-[#0E121A]">
-        <button
-          type="button"
-          onClick={() => setShowTechnicalDetails((prev) => !prev)}
-          className="flex w-full items-center justify-between gap-4 px-5 py-4 text-left transition hover:bg-white/[0.02]"
-        >
-          <div>
-            <h2 className="text-base font-semibold text-white sm:text-lg">
-              05 — Technical evidence
-            </h2>
-            <p className="text-sm text-zinc-400">
-              Expandable details for developers and technical judges (Route
-              scoring, deployment configs, history, and site audit).
-            </p>
-          </div>
+            {/* 02 — Candidate Routes (Explainable Ranking) */}
+            <section className="space-y-3 rounded-2xl border border-slate-800 bg-[#111622] p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-base font-semibold text-white sm:text-lg">
+                  02 — Candidate Routes
+                </h2>
+                <span className="text-xs text-slate-400">
+                  Select a destination to inspect
+                </span>
+              </div>
 
-          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-[#1E2430] bg-[#080A0F] px-3.5 py-2 text-sm text-cyan-300">
-            {showTechnicalDetails ? "Hide Details" : "Inspect Evidence"}
-            {showTechnicalDetails ? (
-              <ChevronUp className="h-4 w-4" />
-            ) : (
-              <ChevronDown className="h-4 w-4" />
-            )}
-          </span>
-        </button>
+              <div className="space-y-3">
+                {candidates.slice(0, 3).map((cand, idx) => {
+                  const isSelected = cand.path === activeCandidate.path;
+                  const tier = classifyCandidate(cand, parentPath);
 
-        {showTechnicalDetails && (
-          <div className="border-t border-[#1E2430] p-5">
-            <div className="flex flex-wrap gap-2 border-b border-[#1E2430] pb-4">
-              <button
-                type="button"
-                onClick={() => setActiveTab("evidence")}
-                className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-xl px-4 py-2 text-sm transition ${
-                  activeTab === "evidence"
-                    ? "bg-cyan-500/20 font-semibold text-cyan-200"
-                    : "text-zinc-300 hover:text-white"
-                }`}
-              >
-                <Network className="h-4 w-4" />
-                Best Replacement Routes
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setActiveTab("autopsy")}
-                className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-xl px-4 py-2 text-sm transition ${
-                  activeTab === "autopsy"
-                    ? "bg-cyan-500/20 font-semibold text-cyan-200"
-                    : "text-zinc-300 hover:text-white"
-                }`}
-              >
-                <FileSearch className="h-4 w-4" />
-                Recovery Configuration
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setActiveTab("timetravel")}
-                className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-xl px-4 py-2 text-sm transition ${
-                  activeTab === "timetravel"
-                    ? "bg-cyan-500/20 font-semibold text-cyan-200"
-                    : "text-zinc-300 hover:text-white"
-                }`}
-              >
-                <History className="h-4 w-4" />
-                Recovery History ({probe?.archive.snapshots.length ?? 0})
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setActiveTab("scanner")}
-                className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-xl px-4 py-2 text-sm transition ${
-                  activeTab === "scanner"
-                    ? "bg-cyan-500/20 font-semibold text-cyan-200"
-                    : "text-zinc-300 hover:text-white"
-                }`}
-              >
-                <SearchCheck className="h-4 w-4" />
-                Site Audit ({probe?.siteAudit.length ?? 0} · {brokenLinksCount}{" "}
-                broken)
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setActiveTab("audit")}
-                className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-xl px-4 py-2 text-sm transition ${
-                  activeTab === "audit"
-                    ? "bg-cyan-500/20 font-semibold text-cyan-200"
-                    : "text-zinc-300 hover:text-white"
-                }`}
-              >
-                <GitPullRequest className="h-4 w-4" />
-                Audit Log
-              </button>
-            </div>
-
-            {activeTab === "evidence" && (
-              <div className="mt-5 grid gap-4 md:grid-cols-2">
-                {candidates.map((cand, index) => {
-                  const selected = cand.path === activeCandidate.path;
                   return (
                     <button
                       key={cand.path}
@@ -1615,291 +1326,618 @@ location = ${pathname} {
                         setSelectedCandidatePath(cand.path);
                         setAllowWeakOverride(false);
                         resetSimulator();
+                        setSelectedNode("candidate");
                       }}
-                      className={`flex flex-col justify-between rounded-xl border p-4 text-left transition ${
-                        selected
-                          ? "border-cyan-400 bg-cyan-500/10"
-                          : "border-[#1E2430] bg-[#080A0F] hover:border-zinc-700"
+                      className={`w-full rounded-xl border p-4 text-left transition ${
+                        isSelected
+                          ? "border-cyan-400 bg-[#161D2C]"
+                          : "border-slate-800 bg-[#141A27] hover:border-slate-700"
                       }`}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-mono text-sm font-semibold text-white">
-                          0{index + 1}. {cand.path}
-                        </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-sm font-semibold text-white">
+                            0{idx + 1}. {cand.path}
+                          </span>
+                          <span
+                            className={`rounded-md border px-2 py-0.5 text-xs font-medium ${tier.badgeClass}`}
+                          >
+                            {tier.label}
+                          </span>
+                        </div>
+
                         <span
-                          className={`rounded-md px-2.5 py-0.5 font-mono text-xs ${
-                            cand.isWeakFallback
-                              ? "bg-amber-500/15 text-amber-300"
-                              : "bg-cyan-500/15 text-cyan-300"
+                          className={`font-mono text-xs font-medium ${
+                            cand.isDestinationHealthy
+                              ? "text-emerald-400"
+                              : "text-rose-400"
                           }`}
                         >
-                          {cand.pathSimilarity}% similarity ·{" "}
-                          {cand.recoveryConfidence}% confidence
+                          HTTP {cand.destinationStatus || 200}
                         </span>
                       </div>
-                      <ul className="mt-3 space-y-1.5 text-sm text-zinc-300">
-                        {cand.evidenceReasons.map((r) => (
-                          <li key={r}>• {r}</li>
+
+                      {/* Plain-English Ranking Explanation */}
+                      <p className="mt-2 text-sm leading-relaxed text-slate-300">
+                        {tier.summary}
+                      </p>
+
+                      {/* Separate Similarity vs Confidence Metrics */}
+                      <div className="mt-3 grid grid-cols-2 gap-3 border-t border-slate-800/90 pt-3">
+                        <div>
+                          <div className="flex items-center justify-between text-xs text-slate-400">
+                            <span>URL similarity</span>
+                            <span className="font-mono font-semibold text-slate-200">
+                              {cand.pathSimilarity}%
+                            </span>
+                          </div>
+                          <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                            <div
+                              className="h-full rounded-full bg-slate-400"
+                              style={{ width: `${cand.pathSimilarity}%` }}
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <div className="flex items-center justify-between text-xs text-slate-400">
+                            <span>Recovery confidence</span>
+                            <span
+                              className={`font-mono font-semibold ${
+                                tier.isSafeForAutoRepair
+                                  ? "text-emerald-300"
+                                  : "text-amber-300"
+                              }`}
+                            >
+                              {cand.recoveryConfidence}%
+                            </span>
+                          </div>
+                          <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                            <div
+                              className={`h-full rounded-full ${
+                                tier.isSafeForAutoRepair
+                                  ? "bg-emerald-400"
+                                  : "bg-amber-400"
+                              }`}
+                              style={{ width: `${cand.recoveryConfidence}%` }}
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Supporting Evidence Tags */}
+                      <div className="mt-3 flex flex-wrap gap-1.5">
+                        {cand.evidenceReasons.slice(0, 3).map((reason) => (
+                          <span
+                            key={reason}
+                            className="rounded-md bg-[#0B0E14] px-2.5 py-1 text-xs text-slate-300"
+                          >
+                            {reason}
+                          </span>
                         ))}
-                      </ul>
+                      </div>
                     </button>
                   );
                 })}
               </div>
-            )}
+            </section>
 
-            {activeTab === "autopsy" && (
-              <div className="mt-5 grid gap-6 lg:grid-cols-12">
-                <div className="space-y-3 lg:col-span-5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-sm font-semibold text-white">
-                      Root-Cause Analysis
-                    </span>
-                    <span className="rounded bg-amber-500/15 px-2.5 py-0.5 font-mono text-xs text-amber-300">
-                      {aiAutopsy?.engineLabel ?? "Evaluating..."}
-                    </span>
-                  </div>
-
-                  <div className="space-y-3 rounded-xl border border-[#1E2430] bg-[#080A0F] p-4 text-sm leading-relaxed text-zinc-300">
-                    <p className="font-semibold text-white">
-                      {aiAutopsy?.failureCategory ?? "Missing Endpoint"}
-                    </p>
-                    <p>{aiAutopsy?.typoAnalysis}</p>
-                    <p>{aiAutopsy?.rootCauseHypothesis}</p>
-                  </div>
-                </div>
-
-                <div className="space-y-3 lg:col-span-7">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-sm font-semibold text-white">
-                      Deployable Server Configuration ({activeCandidate.path})
-                    </span>
-                    <div className="flex gap-1.5 font-mono text-xs">
-                      {(["vercel", "nextjs", "nginx"] as const).map((fmt) => (
-                        <button
-                          key={fmt}
-                          type="button"
-                          onClick={() => setConfigFormat(fmt)}
-                          className={`min-h-[36px] rounded-lg px-3 py-1.5 transition ${
-                            configFormat === fmt
-                              ? "bg-cyan-400 font-semibold text-zinc-950"
-                              : "bg-[#080A0F] text-zinc-300 hover:text-white"
-                          }`}
-                        >
-                          {fmt === "vercel"
-                            ? "vercel.json"
-                            : fmt === "nextjs"
-                            ? "next.config.ts"
-                            : "Nginx"}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-
-                  <pre className="overflow-x-auto rounded-xl border border-[#1E2430] bg-[#080A0F] p-4 font-mono text-xs leading-relaxed text-cyan-200 sm:text-sm">
-                    <code>{generatedRedirectSnippet}</code>
-                  </pre>
-
-                  <div className="flex justify-end">
-                    <button
-                      type="button"
-                      onClick={handleCopyConfig}
-                      className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-4 py-2 text-sm text-cyan-300 transition hover:bg-cyan-500/20"
-                    >
-                      <Copy className="h-4 w-4" />
-                      {copiedConfig ? "Copied Config" : "Copy Configuration"}
-                    </button>
-                  </div>
-                </div>
+            {/* 03 — Repair & Verification Engine (Strict Safety Gates) */}
+            <section className="space-y-4 rounded-2xl border border-slate-800 bg-[#111622] p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-base font-semibold text-white sm:text-lg">
+                  03 — Repair &amp; Verification
+                </h2>
+                <span className="text-xs text-slate-400">
+                  Target: <code className="text-slate-200">{activeCandidate.path}</code>
+                </span>
               </div>
-            )}
 
-            {activeTab === "timetravel" && (
-              <div className="mt-5 space-y-5">
-                {!probe?.archive.available && (
-                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm text-amber-200">
+              {/* Safety Warning Banner for Low-Confidence / Unsafe Candidates */}
+              {!activeCandidateTier.isSafeForAutoRepair && (
+                <div className="space-y-3 rounded-xl border border-amber-500/40 bg-amber-500/10 p-4 text-sm text-amber-100">
+                  <div className="flex items-start gap-2.5">
+                    <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
                     <div>
                       <p className="font-semibold text-amber-300">
-                        No Wayback Machine snapshots found for {pathname}
+                        Automatic Repair Blocked ({activeCandidateTier.label})
                       </p>
-                      <p className="mt-1 text-zinc-300">
-                        Comparing against related pages and sitemap routes
-                        instead.
+                      <p className="mt-1 leading-relaxed text-amber-100/90">
+                        <code>{activeCandidate.path}</code> has only{" "}
+                        {activeCandidate.recoveryConfidence}% recovery
+                        confidence. Wayfinder prevents automatic redirects to
+                        low-confidence fallbacks so visitors are not sent to the
+                        wrong page.
                       </p>
                     </div>
+                  </div>
+
+                  <label className="flex min-h-[40px] cursor-pointer items-center gap-2.5 rounded-lg border border-amber-500/30 bg-[#0B0E14]/70 px-3 py-2 text-xs font-medium text-amber-200 sm:text-sm">
+                    <input
+                      type="checkbox"
+                      checked={allowWeakOverride}
+                      onChange={(e) => setAllowWeakOverride(e.target.checked)}
+                      className="h-4 w-4 shrink-0 accent-amber-400"
+                    />
+                    <span>
+                      Manual override: I understand the risk and want to force
+                      this fallback redirect
+                    </span>
+                  </label>
+                </div>
+              )}
+
+              {/* 5 Verification Gates */}
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {simulatorChecks.map((chk) => (
+                  <div
+                    key={chk.label}
+                    className="flex items-center justify-between rounded-xl border border-slate-800 bg-[#161D2C] px-3.5 py-2.5 text-sm"
+                  >
+                    <span className="text-slate-200">{chk.label}</span>
+                    <span
+                      className={`font-mono text-xs font-semibold ${
+                        chk.status === "pass"
+                          ? "text-emerald-400"
+                          : chk.status === "fail"
+                          ? "text-rose-400"
+                          : "text-slate-400"
+                      }`}
+                    >
+                      {chk.status === "pass"
+                        ? "PASS"
+                        : chk.status === "fail"
+                        ? "FAIL"
+                        : "READY"}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              {/* Primary Action Row */}
+              <div className="flex flex-col gap-2.5 sm:flex-row">
+                <button
+                  type="button"
+                  onClick={handleRunVerifiedRepairSimulator}
+                  disabled={approvalStatus === "simulating" || isRepairLocked}
+                  className={`inline-flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold transition ${
+                    isRepairLocked
+                      ? "cursor-not-allowed border border-slate-700 bg-slate-800/80 text-slate-400"
+                      : approvalStatus === "verified-passed"
+                      ? "bg-emerald-500 text-slate-950 hover:bg-emerald-400"
+                      : !activeCandidateTier.isSafeForAutoRepair &&
+                        allowWeakOverride
+                      ? "bg-amber-400 text-slate-950 hover:bg-amber-300"
+                      : "bg-cyan-400 text-slate-950 hover:bg-cyan-300"
+                  }`}
+                >
+                  {approvalStatus === "simulating" ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : isRepairLocked ? (
+                    <Lock className="h-4 w-4" />
+                  ) : approvalStatus === "verified-passed" ? (
+                    <CheckCircle2 className="h-4 w-4" />
+                  ) : (
+                    <ShieldCheck className="h-4 w-4" />
+                  )}
+                  {approvalStatus === "simulating"
+                    ? "Running 5 Safety Checks..."
+                    : isRepairLocked
+                    ? "Unsafe Repair Blocked"
+                    : approvalStatus === "verified-passed"
+                    ? "Verified & Applied"
+                    : !activeCandidateTier.isSafeForAutoRepair &&
+                      allowWeakOverride
+                    ? "Override & Apply Fallback"
+                    : "Apply & Verify Fix"}
+                </button>
+
+                {approvalStatus === "verified-passed" && probe?.isInternal ? (
+                  <button
+                    type="button"
+                    onClick={handleResetActiveEdgeRule}
+                    disabled={resettingRule}
+                    className="inline-flex min-h-[48px] items-center justify-center gap-2 rounded-xl border border-slate-700 bg-[#161D2C] px-4 py-3 text-sm font-medium text-slate-200 transition hover:border-amber-400 hover:text-amber-300"
+                  >
+                    <Undo2 className="h-4 w-4" />
+                    {resettingRule ? "Undoing..." : "Rollback Fix"}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setApprovalStatus("rejected")}
+                    className={`inline-flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border px-4 py-3 text-sm font-medium transition ${
+                      approvalStatus === "rejected"
+                        ? "border-rose-500/50 bg-rose-500/15 text-rose-300"
+                        : "border-slate-800 bg-[#161D2C] text-slate-300 hover:text-white"
+                    }`}
+                  >
+                    <XCircle className="h-4 w-4" />
+                    Dismiss
+                  </button>
+                )}
+              </div>
+
+              {/* Verified Post-Repair Report */}
+              {verificationReport && (
+                <div className="space-y-3 rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-4 text-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-300">
+                      <FileCheck2 className="h-4 w-4" />
+                      Repair Verification Report ({verificationReport.verdict})
+                    </span>
                     <button
                       type="button"
-                      onClick={() => {
-                        const demo = "https://reactjs.org/docs/hooks-intro.html";
-                        setInputUrl(demo);
-                        setActiveTarget(demo);
-                        executeAutonomousPipeline(demo);
-                      }}
-                      className="min-h-[40px] shrink-0 rounded-lg border border-amber-400/50 bg-[#080A0F] px-3.5 py-2 text-xs font-medium text-amber-300 hover:bg-amber-500/20"
+                      onClick={handleCopyVerificationReport}
+                      className="rounded-lg border border-emerald-400/40 bg-[#0B0E14] px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/20"
                     >
-                      Load Archive Example
+                      {copiedReport ? "Copied" : "Copy Report"}
                     </button>
                   </div>
-                )}
 
-                <div className="grid gap-4 md:grid-cols-2">
-                  <div className="space-y-2 rounded-xl border border-amber-500/30 bg-[#080A0F] p-4 text-sm">
-                    <span className="font-mono text-xs text-amber-400">
-                      ARCHIVED / PREVIOUS
-                    </span>
-                    <p className="text-zinc-300">
-                      Title:{" "}
-                      <strong className="text-white">
-                        {probe?.timeMachine.archivedTitle || "Retired URL"}
-                      </strong>
-                    </p>
-                    <p className="text-zinc-300">
-                      Missing Sections:{" "}
-                      <span className="text-rose-300">
-                        {probe?.timeMachine.missingSections.length
-                          ? probe.timeMachine.missingSections.join(" · ")
-                          : "None"}
-                      </span>
-                    </p>
-                  </div>
+                  <p className="font-mono text-xs text-slate-200 sm:text-sm">
+                    {verificationReport.chainSummary} ·{" "}
+                    {verificationReport.totalLatencyMs} ms
+                  </p>
 
-                  <div className="space-y-2 rounded-xl border border-cyan-500/30 bg-[#080A0F] p-4 text-sm">
-                    <span className="font-mono text-xs text-cyan-300">
-                      LIVE REPLACEMENT ({activeCandidate.path})
-                    </span>
-                    <p className="text-zinc-300">
-                      Title:{" "}
-                      <strong className="text-white">
-                        {probe?.timeMachine.liveTitle || "Live Page"}
-                      </strong>
-                    </p>
-                    <p className="text-zinc-300">
-                      Renamed Path:{" "}
-                      <span className="text-cyan-200">
-                        {probe?.timeMachine.renamedResources.length
-                          ? `${probe.timeMachine.renamedResources[0].from} → ${probe.timeMachine.renamedResources[0].to}`
-                          : "Unchanged"}
-                      </span>
-                    </p>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {activeTab === "scanner" && (
-              <div className="mt-5 overflow-x-auto rounded-xl border border-[#1E2430] bg-[#080A0F]">
-                <table className="w-full text-left text-sm">
-                  <thead className="border-b border-[#1E2430] text-zinc-400">
-                    <tr>
-                      <th className="px-4 py-3">Route Path</th>
-                      <th className="px-4 py-3">Status</th>
-                      <th className="px-4 py-3">Latency</th>
-                      <th className="px-4 py-3">Health</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-[#1E2430]">
-                    {(probe?.siteAudit || []).map((row) => (
-                      <tr key={row.path} className="text-zinc-200">
-                        <td className="px-4 py-3 font-mono text-white">
-                          {row.path}
-                        </td>
-                        <td className="px-4 py-3 font-mono">{row.status}</td>
-                        <td className="px-4 py-3 font-mono text-zinc-400">
-                          {row.latencyMs} ms
-                        </td>
-                        <td className="px-4 py-3">
-                          <span
-                            className={`rounded-md px-2.5 py-1 text-xs font-medium uppercase ${
-                              row.severity === "broken"
-                                ? "bg-rose-500/15 text-rose-400"
-                                : row.severity === "redirect"
-                                ? "bg-amber-500/15 text-amber-300"
-                                : "bg-emerald-500/15 text-emerald-300"
-                            }`}
-                          >
-                            {row.severity}
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-
-            {activeTab === "audit" && (
-              <div className="mt-5 grid gap-6 lg:grid-cols-12">
-                <div className="space-y-2.5 lg:col-span-6">
-                  <span className="block text-sm font-semibold text-white">
-                    Recent Verification Events
-                  </span>
-                  {auditTrail.map((item) => (
-                    <div
-                      key={item.id}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-[#1E2430] bg-[#080A0F] px-4 py-3 text-sm"
+                  {probe?.isInternal && (
+                    <a
+                      href={pathname}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400"
                     >
-                      <span className="truncate font-mono text-white">
-                        {item.target}
+                      Test Repaired Link in New Tab
+                      <ExternalLink className="h-4 w-4" />
+                    </a>
+                  )}
+                </div>
+              )}
+            </section>
+          </div>
+        </div>
+
+        {/* 04 — Expandable Technical Evidence */}
+        <section className="rounded-2xl border border-slate-800 bg-[#111622]">
+          <button
+            type="button"
+            onClick={() => setShowTechnicalDetails((prev) => !prev)}
+            className="flex min-h-[60px] w-full items-center justify-between gap-4 px-5 py-4 text-left transition hover:bg-white/[0.02]"
+          >
+            <div>
+              <h2 className="text-base font-semibold text-white sm:text-lg">
+                04 — Technical Evidence
+              </h2>
+              <p className="mt-0.5 text-sm text-slate-400">
+                Server redirect configs, AI root-cause analysis, archive
+                snapshots, site audit, and verification logs.
+              </p>
+            </div>
+
+            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-slate-700 bg-[#161D2C] px-4 py-2 text-sm font-medium text-cyan-300">
+              {showTechnicalDetails ? "Hide Details" : "Inspect Evidence"}
+              {showTechnicalDetails ? (
+                <ChevronUp className="h-4 w-4" />
+              ) : (
+                <ChevronDown className="h-4 w-4" />
+              )}
+            </span>
+          </button>
+
+          {showTechnicalDetails && (
+            <div className="border-t border-slate-800 p-5">
+              <div className="flex flex-wrap gap-2 border-b border-slate-800 pb-4">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("autopsy")}
+                  className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl px-4 py-2 text-sm font-medium transition ${
+                    activeTab === "autopsy"
+                      ? "bg-cyan-400/20 text-cyan-200"
+                      : "text-slate-300 hover:text-white"
+                  }`}
+                >
+                  <FileSearch className="h-4 w-4" />
+                  Config &amp; Analysis
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("timetravel")}
+                  className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl px-4 py-2 text-sm font-medium transition ${
+                    activeTab === "timetravel"
+                      ? "bg-cyan-400/20 text-cyan-200"
+                      : "text-slate-300 hover:text-white"
+                  }`}
+                >
+                  <History className="h-4 w-4" />
+                  Archive History ({probe?.archive.snapshots.length ?? 0})
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("scanner")}
+                  className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl px-4 py-2 text-sm font-medium transition ${
+                    activeTab === "scanner"
+                      ? "bg-cyan-400/20 text-cyan-200"
+                      : "text-slate-300 hover:text-white"
+                  }`}
+                >
+                  <SearchCheck className="h-4 w-4" />
+                  Site Audit ({probe?.siteAudit.length ?? 0} ·{" "}
+                  {brokenLinksCount} broken)
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("audit")}
+                  className={`inline-flex min-h-[44px] items-center gap-2 rounded-xl px-4 py-2 text-sm font-medium transition ${
+                    activeTab === "audit"
+                      ? "bg-cyan-400/20 text-cyan-200"
+                      : "text-slate-300 hover:text-white"
+                  }`}
+                >
+                  <GitPullRequest className="h-4 w-4" />
+                  Verification Logs
+                </button>
+              </div>
+
+              {activeTab === "autopsy" && (
+                <div className="mt-5 grid grid-cols-1 gap-6 lg:grid-cols-12">
+                  <div className="space-y-3 lg:col-span-5">
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm font-semibold text-white">
+                        AI Failure Analysis
                       </span>
-                      <span className="shrink-0 font-mono text-xs text-cyan-300">
-                        HTTP {item.status} · {item.originSource}
+                      <span className="rounded-md bg-amber-500/15 px-2.5 py-1 font-mono text-xs text-amber-300">
+                        {aiAutopsy?.engineLabel ?? "Evaluating..."}
                       </span>
                     </div>
-                  ))}
-                </div>
 
-                <div className="space-y-3 lg:col-span-6">
-                  <span className="block text-sm font-semibold text-white">
-                    Engineering Notes
-                  </span>
-                  <form onSubmit={handleSaveNote} className="flex flex-wrap gap-2">
-                    <input
-                      type="text"
-                      value={author}
-                      onChange={(e) => setAuthor(e.target.value)}
-                      placeholder="Name"
-                      className="min-h-[42px] w-28 rounded-xl border border-[#1E2430] bg-[#080A0F] px-3 py-2 text-sm text-white placeholder-zinc-500 focus:outline-none"
-                    />
-                    <input
-                      type="text"
-                      value={noteMessage}
-                      onChange={(e) => setNoteMessage(e.target.value)}
-                      placeholder="Add verification note..."
-                      required
-                      className="min-h-[42px] flex-1 rounded-xl border border-[#1E2430] bg-[#080A0F] px-3 py-2 text-sm text-white placeholder-zinc-500 focus:outline-none"
-                    />
-                    <button
-                      type="submit"
-                      disabled={submittingNote}
-                      className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-cyan-400 px-4 py-2 text-sm font-semibold text-zinc-950"
-                    >
-                      <Send className="h-4 w-4" />
-                      Save
-                    </button>
-                  </form>
+                    <div className="space-y-3 rounded-xl border border-slate-800 bg-[#0B0E14] p-4 text-sm leading-relaxed text-slate-300">
+                      <p className="font-semibold text-white">
+                        {aiAutopsy?.failureCategory ?? "Missing Endpoint"}
+                      </p>
+                      <p>{aiAutopsy?.typoAnalysis}</p>
+                      <p>{aiAutopsy?.rootCauseHypothesis}</p>
+                    </div>
+                  </div>
 
-                  <div className="space-y-2">
-                    {notes.map((n) => (
-                      <div
-                        key={n.id}
-                        className="rounded-xl border border-[#1E2430] bg-[#080A0F] px-4 py-3 text-sm"
+                  <div className="space-y-3 lg:col-span-7">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-white">
+                        Deployable Redirect Config ({activeCandidate.path})
+                      </span>
+                      <div className="flex gap-1.5 font-mono text-xs">
+                        {(["vercel", "nextjs", "nginx"] as const).map((fmt) => (
+                          <button
+                            key={fmt}
+                            type="button"
+                            onClick={() => setConfigFormat(fmt)}
+                            className={`min-h-[38px] rounded-lg px-3 py-1.5 transition ${
+                              configFormat === fmt
+                                ? "bg-cyan-400 font-semibold text-slate-950"
+                                : "bg-[#0B0E14] text-slate-300 hover:text-white"
+                            }`}
+                          >
+                            {fmt === "vercel"
+                              ? "vercel.json"
+                              : fmt === "nextjs"
+                              ? "next.config.ts"
+                              : "Nginx"}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <pre className="overflow-x-auto rounded-xl border border-slate-800 bg-[#0B0E14] p-4 font-mono text-xs leading-relaxed text-cyan-200 sm:text-sm">
+                      <code>{generatedRedirectSnippet}</code>
+                    </pre>
+
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        onClick={handleCopyConfig}
+                        className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-4 py-2 text-sm font-medium text-cyan-300 transition hover:bg-cyan-500/20"
                       >
-                        <div className="flex items-center justify-between text-xs text-zinc-400">
-                          <span className="font-semibold text-cyan-300">
-                            @{n.author}
-                          </span>
-                          <span>{n.createdAt}</span>
-                        </div>
-                        <p className="mt-1 text-zinc-200">{n.message}</p>
+                        <Copy className="h-4 w-4" />
+                        {copiedConfig ? "Copied Config" : "Copy Configuration"}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {activeTab === "timetravel" && (
+                <div className="mt-5 space-y-5">
+                  {!probe?.archive.available && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm text-amber-200">
+                      <div>
+                        <p className="font-semibold text-amber-300">
+                          0 Wayback Machine snapshots found for {pathname}
+                        </p>
+                        <p className="mt-1 text-slate-300">
+                          Comparing against live site structure and sitemap
+                          manifest instead.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const demo =
+                            "https://reactjs.org/docs/hooks-intro.html";
+                          setInputUrl(demo);
+                          setActiveTarget(demo);
+                          executeAutonomousPipeline(demo);
+                        }}
+                        className="min-h-[42px] shrink-0 rounded-xl border border-amber-400/50 bg-[#0B0E14] px-4 py-2 text-xs font-semibold text-amber-300 hover:bg-amber-500/20"
+                      >
+                        Load Real Archive Example
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                    <div className="space-y-2 rounded-xl border border-amber-500/30 bg-[#0B0E14] p-4 text-sm">
+                      <span className="font-mono text-xs text-amber-400">
+                        ARCHIVED / RETIRED
+                      </span>
+                      <p className="text-slate-300">
+                        Title:{" "}
+                        <strong className="text-white">
+                          {probe?.timeMachine.archivedTitle || "Retired URL"}
+                        </strong>
+                      </p>
+                      <p className="text-slate-300">
+                        Missing Sections:{" "}
+                        <span className="text-rose-300">
+                          {probe?.timeMachine.missingSections.length
+                            ? probe.timeMachine.missingSections.join(" · ")
+                            : "None"}
+                        </span>
+                      </p>
+                    </div>
+
+                    <div className="space-y-2 rounded-xl border border-emerald-500/30 bg-[#0B0E14] p-4 text-sm">
+                      <span className="font-mono text-xs text-emerald-300">
+                        LIVE DESTINATION ({activeCandidate.path})
+                      </span>
+                      <p className="text-slate-300">
+                        Title:{" "}
+                        <strong className="text-white">
+                          {probe?.timeMachine.liveTitle || "Live Page"}
+                        </strong>
+                      </p>
+                      <p className="text-slate-300">
+                        Path Mapping:{" "}
+                        <span className="text-cyan-200">
+                          {probe?.timeMachine.renamedResources.length
+                            ? `${probe.timeMachine.renamedResources[0].from} → ${probe.timeMachine.renamedResources[0].to}`
+                            : "Unchanged"}
+                        </span>
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {activeTab === "scanner" && (
+                <div className="mt-5 overflow-x-auto rounded-xl border border-slate-800 bg-[#0B0E14]">
+                  <table className="w-full text-left text-sm">
+                    <thead className="border-b border-slate-800 text-slate-400">
+                      <tr>
+                        <th className="px-4 py-3">Discovered Route</th>
+                        <th className="px-4 py-3">HTTP Status</th>
+                        <th className="px-4 py-3">Latency</th>
+                        <th className="px-4 py-3">Health</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/80">
+                      {(probe?.siteAudit || []).map((row) => (
+                        <tr key={row.path} className="text-slate-200">
+                          <td className="px-4 py-3 font-mono text-white">
+                            {row.path}
+                          </td>
+                          <td className="px-4 py-3 font-mono">{row.status}</td>
+                          <td className="px-4 py-3 font-mono text-slate-400">
+                            {row.latencyMs} ms
+                          </td>
+                          <td className="px-4 py-3">
+                            <span
+                              className={`rounded-md px-2.5 py-1 text-xs font-medium uppercase ${
+                                row.severity === "broken"
+                                  ? "bg-rose-500/15 text-rose-400"
+                                  : row.severity === "redirect"
+                                  ? "bg-amber-500/15 text-amber-300"
+                                  : "bg-emerald-500/15 text-emerald-300"
+                              }`}
+                            >
+                              {row.severity}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {activeTab === "audit" && (
+                <div className="mt-5 grid grid-cols-1 gap-6 lg:grid-cols-12">
+                  <div className="space-y-2.5 lg:col-span-6">
+                    <span className="block text-sm font-semibold text-white">
+                      Verification Telemetry
+                    </span>
+                    {auditTrail.map((item) => (
+                      <div
+                        key={item.id}
+                        className="flex items-center justify-between gap-2 rounded-xl border border-slate-800 bg-[#0B0E14] px-4 py-3 text-sm"
+                      >
+                        <span className="truncate font-mono text-white">
+                          {item.target}
+                        </span>
+                        <span className="shrink-0 font-mono text-xs text-cyan-300">
+                          HTTP {item.status} · {item.originSource}
+                        </span>
                       </div>
                     ))}
                   </div>
+
+                  <div className="space-y-3 lg:col-span-6">
+                    <span className="block text-sm font-semibold text-white">
+                      Engineering Notes
+                    </span>
+                    <form
+                      onSubmit={handleSaveNote}
+                      className="flex flex-wrap gap-2"
+                    >
+                      <input
+                        type="text"
+                        value={author}
+                        onChange={(e) => setAuthor(e.target.value)}
+                        placeholder="Name"
+                        className="min-h-[44px] w-28 rounded-xl border border-slate-800 bg-[#0B0E14] px-3 py-2 text-sm text-white placeholder-slate-500 focus:outline-none"
+                      />
+                      <input
+                        type="text"
+                        value={noteMessage}
+                        onChange={(e) => setNoteMessage(e.target.value)}
+                        placeholder="Add verification note..."
+                        required
+                        className="min-h-[44px] flex-1 rounded-xl border border-slate-800 bg-[#0B0E14] px-3 py-2 text-sm text-white placeholder-slate-500 focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        disabled={submittingNote}
+                        className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-cyan-400 px-4 py-2 text-sm font-semibold text-slate-950"
+                      >
+                        <Send className="h-4 w-4" />
+                        Save
+                      </button>
+                    </form>
+
+                    <div className="space-y-2">
+                      {notes.map((n) => (
+                        <div
+                          key={n.id}
+                          className="rounded-xl border border-slate-800 bg-[#0B0E14] px-4 py-3 text-sm"
+                        >
+                          <div className="flex items-center justify-between text-xs text-slate-400">
+                            <span className="font-semibold text-cyan-300">
+                              @{n.author}
+                            </span>
+                            <span>{n.createdAt}</span>
+                          </div>
+                          <p className="mt-1 text-slate-200">{n.message}</p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
                 </div>
-              </div>
-            )}
-          </div>
-        )}
-      </section>
+              )}
+            </div>
+          )}
+        </section>
+      </div>
     </div>
   );
 }
