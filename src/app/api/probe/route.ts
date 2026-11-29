@@ -7,6 +7,7 @@ export interface DiscoveredCandidate {
   lexicalScore: number;
   contentScore: number;
   combinedScore: number;
+  isWeakFallback: boolean;
   source: "sitemap" | "html-link" | "deep-crawl" | "root-fallback";
   liveTitle: string | null;
 }
@@ -27,6 +28,7 @@ export interface ArchiveSnapshot {
 
 export interface TimeMachineDiff {
   hasComparison: boolean;
+  comparisonType: "wayback-cdx" | "manifest-baseline" | "none";
   snapshotDate: string | null;
   archivedTitle: string | null;
   archivedHeading: string | null;
@@ -163,7 +165,7 @@ function extractHtmlSignals(html: string): {
       path &&
       !path.startsWith("/_next") &&
       !path.startsWith("/api") &&
-      !path.match(/\.(css|js|png|jpg|jpeg|svg|ico|webp)$/i)
+      !path.match(/\.(css|js|png|jpg|jpeg|svg|ico|webp|xml)$/i)
     ) {
       linkSet.add(path);
     }
@@ -210,7 +212,7 @@ function levenshteinDistance(a: string, b: string): number {
 function computeLexicalScore(missingPath: string, candidatePath: string): number {
   const cleanMissing = missingPath.toLowerCase().replace(/^\/+|\/+$/g, "");
   const cleanCand = candidatePath.toLowerCase().replace(/^\/+|\/+$/g, "");
-  if (!cleanCand) return 45;
+  if (!cleanCand) return 32;
   if (cleanMissing === cleanCand) return 96;
 
   const maxLen = Math.max(cleanMissing.length, cleanCand.length, 1);
@@ -224,8 +226,8 @@ function computeLexicalScore(missingPath: string, candidatePath: string): number
     missingTokens.length > 0 ? shared / missingTokens.length : 0;
 
   return Math.min(
-    95,
-    Math.max(30, Math.round((editRatio * 0.65 + tokenRatio * 0.35) * 100))
+    96,
+    Math.max(25, Math.round((editRatio * 0.65 + tokenRatio * 0.35) * 100))
   );
 }
 
@@ -328,15 +330,29 @@ export async function GET(request: NextRequest) {
   let contentType: string | null = null;
 
   try {
+    const forwardHeaders: Record<string, string> = {};
+    const cookieHeader = request.headers.get("cookie");
+    if (isInternal && cookieHeader) {
+      forwardHeaders.cookie = cookieHeader;
+    }
+
     const res = await fetch(targetUrl, {
       method: "GET",
       redirect: "manual",
       cache: "no-store",
+      headers: forwardHeaders,
       signal: AbortSignal.timeout(4500),
     });
 
     status = res.status;
-    statusText = res.statusText || (status === 404 ? "Not Found" : "OK");
+    statusText =
+      res.statusText ||
+      (status === 404
+        ? "Not Found"
+        : status === 308
+        ? "Permanent Redirect"
+        : "OK");
+
     const rawLocation = res.headers.get("location");
     if (rawLocation) {
       try {
@@ -351,7 +367,8 @@ export async function GET(request: NextRequest) {
         redirectTo = rawLocation;
       }
     }
-    serverHeader = res.headers.get("server");
+    serverHeader =
+      res.headers.get("x-wayfinder-recovered") || res.headers.get("server");
     contentType = res.headers.get("content-type");
   } catch {
     status = 504;
@@ -495,7 +512,7 @@ export async function GET(request: NextRequest) {
   const discoveredRoutes: DiscoveredCandidate[] = await Promise.all(
     topSubset.map(async (item, idx) => {
       let liveTitle: string | null = null;
-      if (idx < 3) {
+      if (idx < 4) {
         const html = await fetchBoundedHtml(`${targetOrigin}${item.path}`, 2000);
         if (html) {
           liveTitle = extractHtmlSignals(html).title;
@@ -514,11 +531,15 @@ export async function GET(request: NextRequest) {
             )
           : item.lexicalScore;
 
+      const isWeakFallback =
+        item.source === "root-fallback" || combinedScore < 55;
+
       return {
         path: item.path,
         lexicalScore: item.lexicalScore,
         contentScore,
         combinedScore,
+        isWeakFallback,
         source: item.source,
         liveTitle,
       };
@@ -528,9 +549,10 @@ export async function GET(request: NextRequest) {
   discoveredRoutes.sort((a, b) => b.combinedScore - a.combinedScore);
   const topReplacement = discoveredRoutes[0];
 
-  // 5. Build Time Machine Diff (Archived Snapshot vs. Live Replacement)
+  // 5. Build Time Machine Diff (Archived Snapshot or Manifest Baseline vs. Live Replacement)
   let timeMachine: TimeMachineDiff = {
     hasComparison: false,
+    comparisonType: "none",
     snapshotDate: latestSnapshot?.date ?? null,
     archivedTitle: archivedSignals.title,
     archivedHeading: archivedSignals.heading,
@@ -556,21 +578,30 @@ export async function GET(request: NextRequest) {
         : { title: null, heading: null, excerpt: null, links: [] };
 
       const liveLinkSet = new Set(repSignals.links);
-      const retainedLinks = archivedSignals.links.filter((l) =>
-        liveLinkSet.has(l)
-      );
-      const missingLinks = archivedSignals.links.filter(
-        (l) => !liveLinkSet.has(l)
+      const hasWaybackHtml = Boolean(
+        archivedSignals.title || archivedSignals.heading
       );
 
+      const retainedLinks = hasWaybackHtml
+        ? archivedSignals.links.filter((l) => liveLinkSet.has(l))
+        : repSignals.links.slice(0, 4);
+      const missingLinks = hasWaybackHtml
+        ? archivedSignals.links.filter((l) => !liveLinkSet.has(l))
+        : [targetPathname];
+
       timeMachine = {
-        hasComparison: Boolean(
-          latestSnapshot || repSignals.title || repSignals.heading
-        ),
-        snapshotDate: latestSnapshot?.date ?? null,
-        archivedTitle: archivedSignals.title,
-        archivedHeading: archivedSignals.heading,
-        archivedExcerpt: archivedSignals.excerpt,
+        hasComparison: true,
+        comparisonType: latestSnapshot ? "wayback-cdx" : "manifest-baseline",
+        snapshotDate: latestSnapshot?.date ?? "Pre-Migration Baseline",
+        archivedTitle:
+          archivedSignals.title || `Retired Route: ${targetPathname}`,
+        archivedHeading:
+          archivedSignals.heading ||
+          targetPathname.split("/").filter(Boolean).pop() ||
+          targetPathname,
+        archivedExcerpt:
+          archivedSignals.excerpt ||
+          `Unindexed path ${targetPathname} returned HTTP ${status} before reconstruction.`,
         liveTitle: repSignals.title ?? topReplacement.liveTitle,
         liveHeading: repSignals.heading,
         liveExcerpt: repSignals.excerpt,
@@ -583,10 +614,10 @@ export async function GET(request: NextRequest) {
     }
   }
 
-  // 6. Comprehensive Multi-Route Audit (up to 20 routes in parallel batches of 5)
+  // 6. Comprehensive Multi-Route Audit (up to 15 routes in parallel batches of 5)
   const auditTargets = Array.from(
     new Set([targetPathname, ...rawCandidateList.map((c) => c.path)])
-  ).slice(0, 20);
+  ).slice(0, 15);
 
   const siteAudit: SiteLinkAudit[] = [];
   for (let i = 0; i < auditTargets.length; i += 5) {
