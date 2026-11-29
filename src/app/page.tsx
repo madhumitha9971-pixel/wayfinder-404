@@ -11,23 +11,72 @@ import {
   Compass,
   ShieldAlert,
   Sparkles,
+  Globe,
+  Ghost,
+  CheckCircle2,
+  ExternalLink,
 } from "lucide-react";
 
+interface ProbeResult {
+  target: string;
+  status: number;
+  statusLabel: string;
+  latencyMs: number;
+  redirectTo: string | null;
+  isGhostRoute: boolean;
+  archiveUrl: string | null;
+  archiveDate: string | null;
+  error?: string;
+}
+
 const SAMPLE_SIGNALS = [
-  { path: "/lost-signal-demo", status: "404 · Missing", tag: "Beacon Test" },
-  { path: "/products/old-catalog", status: "404 · Missing", tag: "Deprecated" },
-  { path: "/docs/api-v1", status: "404 · Missing", tag: "Moved Route" },
+  { path: "/lost-signal-demo", label: "404 Beacon Probe" },
+  { path: "/products/old-catalog", label: "Deprecated Route" },
+  { path: "https://example.com/nonexistent-page-404", label: "External 404 Test" },
 ];
 
 export default function HomePage() {
   const router = useRouter();
   const [queryPath, setQueryPath] = useState("/lost-signal-demo");
+  const [probing, setProbing] = useState(false);
+  const [probeResult, setProbeResult] = useState<ProbeResult | null>(null);
 
-  const handleInvestigate = (e: FormEvent) => {
+  const handleOpen404 = (e: FormEvent) => {
     e.preventDefault();
     const cleaned = queryPath.trim() || "/lost-signal-demo";
+    if (cleaned.startsWith("http://") || cleaned.startsWith("https://")) {
+      handleRunProbe();
+      return;
+    }
     const normalized = cleaned.startsWith("/") ? cleaned : `/${cleaned}`;
     router.push(normalized);
+  };
+
+  const handleRunProbe = async (overrideTarget?: string) => {
+    const target = (overrideTarget ?? queryPath).trim() || "/lost-signal-demo";
+    setProbing(true);
+    setProbeResult(null);
+    try {
+      const res = await fetch(
+        `/api/probe?target=${encodeURIComponent(target)}`
+      );
+      const data = await res.json();
+      setProbeResult(data);
+    } catch {
+      setProbeResult({
+        target,
+        status: 500,
+        statusLabel: "PROBE FAILED",
+        latencyMs: 0,
+        redirectTo: null,
+        isGhostRoute: false,
+        archiveUrl: null,
+        archiveDate: null,
+        error: "Unable to reach diagnostic probe endpoint.",
+      });
+    } finally {
+      setProbing(false);
+    }
   };
 
   return (
@@ -55,11 +104,11 @@ export default function HomePage() {
       </header>
 
       {/* Hero Investigation Terminal */}
-      <section className="my-10 space-y-8">
+      <section className="my-10 space-y-6">
         <div className="space-y-4">
           <div className="inline-flex items-center gap-2 rounded-full border border-amber-400/30 bg-amber-500/10 px-3 py-1 font-mono text-xs text-amber-300">
             <Sparkles className="h-3.5 w-3.5" />
-            HTTP 404 AUTOPSY &amp; ROUTE RECOVERY ENGINE
+            HTTP 404 AUTOPSY &amp; GHOST ROUTE RADAR
           </div>
 
           <h1 className="text-3xl font-bold tracking-tight text-white sm:text-5xl">
@@ -70,15 +119,15 @@ export default function HomePage() {
           </h1>
 
           <p className="max-w-2xl text-sm leading-relaxed text-slate-300 sm:text-base">
-            Enter any broken or mistyped path to trigger a live HTTP 404 beacon,
-            run a URL structure autopsy, query the Wayback Machine archive, and
-            log recovery coordinates for other lost travelers.
+            Enter a broken path or full URL to trigger a real HTTP 404 beacon,
+            run a live latency &amp; Ghost Route scan, inspect Wayback snapshots,
+            and log recovery coordinates for other lost travelers.
           </p>
         </div>
 
-        {/* URL Investigation Input */}
+        {/* Dual Action Investigation Bar */}
         <form
-          onSubmit={handleInvestigate}
+          onSubmit={handleOpen404}
           className="glass-panel flex flex-col gap-3 rounded-2xl p-3 sm:flex-row sm:items-center"
         >
           <div className="flex flex-1 items-center gap-2.5 rounded-xl bg-slate-950/80 px-3.5 py-3 ring-1 ring-slate-800 focus-within:ring-cyan-400/60">
@@ -87,35 +136,119 @@ export default function HomePage() {
               type="text"
               value={queryPath}
               onChange={(e) => setQueryPath(e.target.value)}
-              placeholder="Enter a missing URL path (e.g. /products/old)..."
-              aria-label="Missing URL path"
+              placeholder="Enter /missing-path or https://..."
+              aria-label="Missing URL path or address"
               className="w-full bg-transparent font-mono text-sm text-white placeholder-slate-500 focus:outline-none"
             />
           </div>
 
-          <button
-            type="submit"
-            className="inline-flex items-center justify-center gap-2 rounded-xl bg-cyan-400 px-5 py-3 font-mono text-sm font-semibold text-slate-950 transition hover:bg-cyan-300 active:scale-[0.99]"
-          >
-            Investigate Route
-            <ArrowRight className="h-4 w-4" />
-          </button>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={probing}
+              onClick={() => handleRunProbe()}
+              className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl border border-amber-400/40 bg-amber-500/15 px-4 py-3 font-mono text-xs font-semibold text-amber-200 transition hover:bg-amber-500/25 disabled:opacity-50 sm:flex-initial"
+            >
+              <Globe className="h-4 w-4" />
+              {probing ? "Probing..." : "Live Health Probe"}
+            </button>
+
+            <button
+              type="submit"
+              className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-cyan-400 px-5 py-3 font-mono text-xs font-semibold text-slate-950 transition hover:bg-cyan-300 sm:flex-initial"
+            >
+              Trigger 404 Beacon
+              <ArrowRight className="h-4 w-4" />
+            </button>
+          </div>
         </form>
+
+        {/* Live Probe Telemetry Output */}
+        {probeResult && (
+          <div className="glass-panel-amber space-y-3 rounded-2xl p-4 font-mono text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
+              <span className="font-semibold text-amber-300">
+                DIAGNOSTIC TELEMETRY · {probeResult.statusLabel}
+              </span>
+              <span className="rounded bg-slate-900 px-2.5 py-0.5 text-cyan-300">
+                HTTP {probeResult.status} · {probeResult.latencyMs}ms
+              </span>
+            </div>
+
+            {probeResult.error ? (
+              <p className="text-rose-300">{probeResult.error}</p>
+            ) : (
+              <div className="space-y-2 text-slate-300">
+                <p className="break-all">
+                  <span className="text-slate-500">Target:</span>{" "}
+                  {probeResult.target}
+                </p>
+
+                {probeResult.redirectTo && (
+                  <p className="text-cyan-300">
+                    <span className="text-slate-500">Redirect Location:</span>{" "}
+                    {probeResult.redirectTo}
+                  </p>
+                )}
+
+                {probeResult.status === 404 && (
+                  <div className="mt-2 rounded-xl border border-slate-800 bg-slate-950/80 p-3">
+                    {probeResult.isGhostRoute && probeResult.archiveUrl ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-amber-300">
+                          <Ghost className="h-4 w-4" />
+                          <span>
+                            GHOST ROUTE DETECTED — Previously archived on{" "}
+                            {probeResult.archiveDate ?? "Wayback"}
+                          </span>
+                        </div>
+                        <a
+                          href={probeResult.archiveUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 rounded-lg bg-amber-400 px-3 py-1.5 font-semibold text-slate-950 hover:bg-amber-300"
+                        >
+                          Recover Ghost Snapshot
+                          <ExternalLink className="h-3.5 w-3.5" />
+                        </a>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-2 text-slate-400">
+                        <CheckCircle2 className="h-4 w-4 text-cyan-400" />
+                        <span>
+                          UNCHARTED SIGNAL — No prior Wayback snapshot found for
+                          this 404 path.
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Quick Trigger Pills */}
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-mono text-xs text-slate-400">
-            Quick 404 probes:
+            Quick test signals:
           </span>
           {SAMPLE_SIGNALS.map((sig) => (
             <button
               key={sig.path}
               type="button"
-              onClick={() => router.push(sig.path)}
+              onClick={() => {
+                setQueryPath(sig.path);
+                if (sig.path.startsWith("http")) {
+                  handleRunProbe(sig.path);
+                } else {
+                  router.push(sig.path);
+                }
+              }}
               className="inline-flex items-center gap-2 rounded-lg border border-slate-700/80 bg-slate-900/70 px-3 py-1.5 font-mono text-xs text-slate-300 transition hover:border-cyan-400/50 hover:text-cyan-300"
             >
               <ShieldAlert className="h-3.5 w-3.5 text-amber-400" />
-              {sig.path}
+              {sig.label}
             </button>
           ))}
         </div>
@@ -127,22 +260,22 @@ export default function HomePage() {
               <Radar className="h-5 w-5" />
             </div>
             <h2 className="font-mono text-sm font-semibold text-white">
-              Live Radar
+              Live 3D Radar
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-slate-400">
-              3D WebGL signal beacon tracking active 404 anomalies in real time.
+              Interactive Three.js distress beacon with synthesized pulse audio.
             </p>
           </div>
 
           <div className="glass-panel rounded-2xl p-4">
             <div className="mb-3 flex h-9 w-9 items-center justify-center rounded-lg bg-amber-500/15 text-amber-400">
-              <Terminal className="h-5 w-5" />
+              <Ghost className="h-5 w-5" />
             </div>
             <h2 className="font-mono text-sm font-semibold text-white">
-              AI Investigator
+              Ghost Route Scan
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-slate-400">
-              Command-line URL autopsy with similarity scoring and one-click recovery.
+              Detects vanished URLs by pairing live HTTP checks with Wayback CDX.
             </p>
           </div>
 
@@ -151,10 +284,10 @@ export default function HomePage() {
               <History className="h-5 w-5" />
             </div>
             <h2 className="font-mono text-sm font-semibold text-white">
-              Route Archive
+              URL Autopsy CLI
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-slate-400">
-              Queries Wayback Machine CDX snapshots for vanished destinations.
+              Diagnoses slug anomalies, similarity scores, and one-click recovery.
             </p>
           </div>
 
@@ -166,7 +299,7 @@ export default function HomePage() {
               Lost &amp; Found Log
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-slate-400">
-              Supabase-backed traveler notes and community recovery hints.
+              Supabase-backed traveler log for sharing working recovery links.
             </p>
           </div>
         </div>
