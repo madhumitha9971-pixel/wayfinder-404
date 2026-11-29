@@ -2,14 +2,14 @@
 
 import { Suspense } from "react";
 import { useSearchParams } from "next/navigation";
-import ForensicsLab from "@/components/ForensicsLab";
+import SignalWorldLab from "@/components/SignalWorldLab";
 
 function InvestigateContent() {
   const searchParams = useSearchParams();
   const target =
-    searchParams.get("target") || "https://example.com/products/old-model";
+    searchParams.get("target") || "https://example.com/archive/missing-resource";
 
-  return <ForensicsLab initialTarget={target} forced404={false} />;
+  return <SignalWorldLab initialTarget={target} forced404={false} />;
 }
 
 export default function InvestigatePage() {
@@ -17,7 +17,7 @@ export default function InvestigatePage() {
     <Suspense
       fallback={
         <div className="flex min-h-screen items-center justify-center font-mono text-xs text-zinc-400">
-          Initializing Signal Forensics Lab...
+          Initialising 3D Lost-World Lab...
         </div>
       }
     >
