@@ -1,20 +1,29 @@
 import { NextRequest, NextResponse } from "next/server";
 
-interface ProbeResponse {
+export interface ProbePayload {
   target: string;
+  isInternal: boolean;
   status: number;
-  statusLabel: string;
+  statusText: string;
   latencyMs: number;
   redirectTo: string | null;
-  isGhostRoute: boolean;
-  archiveUrl: string | null;
-  archiveDate: string | null;
+  checkedAt: string;
+  archive: {
+    available: boolean;
+    url: string | null;
+    closestDate: string | null;
+    firstDate: string | null;
+  };
+}
+
+function formatCdxDate(ts?: string | null): string | null {
+  if (!ts || ts.length < 8) return null;
+  return `${ts.slice(0, 4)}-${ts.slice(4, 6)}-${ts.slice(6, 8)}`;
 }
 
 export async function GET(request: NextRequest) {
-  const rawInput = request.nextUrl.searchParams.get("target")?.trim();
-
-  if (!rawInput) {
+  const raw = request.nextUrl.searchParams.get("target")?.trim();
+  if (!raw) {
     return NextResponse.json(
       { error: "Missing target parameter" },
       { status: 400 }
@@ -22,33 +31,38 @@ export async function GET(request: NextRequest) {
   }
 
   let targetUrl: string;
+  let isInternal = false;
+
   try {
-    if (rawInput.startsWith("http://") || rawInput.startsWith("https://")) {
-      const parsed = new URL(rawInput);
+    if (raw.startsWith("http://") || raw.startsWith("https://")) {
+      const parsed = new URL(raw);
       if (
         parsed.hostname === "localhost" ||
         parsed.hostname === "127.0.0.1" ||
         parsed.hostname.endsWith(".local")
       ) {
         return NextResponse.json(
-          { error: "Private network targets are blocked" },
+          { error: "Local network targets are restricted" },
           { status: 400 }
         );
       }
       targetUrl = parsed.toString();
+      isInternal = parsed.origin === request.nextUrl.origin;
     } else {
-      const normalizedPath = rawInput.startsWith("/") ? rawInput : `/${rawInput}`;
-      targetUrl = `${request.nextUrl.origin}${normalizedPath}`;
+      const normalized = raw.startsWith("/") ? raw : `/${raw}`;
+      targetUrl = `${request.nextUrl.origin}${normalized}`;
+      isInternal = true;
     }
   } catch {
     return NextResponse.json(
-      { error: "Invalid URL or route format" },
+      { error: "Malformed URL syntax" },
       { status: 400 }
     );
   }
 
   const start = Date.now();
   let status = 502;
+  let statusText = "Bad Gateway";
   let redirectTo: string | null = null;
 
   try {
@@ -64,55 +78,68 @@ export async function GET(request: NextRequest) {
 
     clearTimeout(timer);
     status = res.status;
+    statusText = res.statusText || (status === 404 ? "Not Found" : "OK");
     redirectTo = res.headers.get("location");
   } catch {
     status = 504;
+    statusText = "Gateway Timeout";
   }
 
   const latencyMs = Date.now() - start;
 
-  let statusLabel = "UNKNOWN ANOMALY";
-  if (status >= 200 && status < 300) statusLabel = "ONLINE · HEALTHY";
-  else if (status >= 300 && status < 400) statusLabel = "REDIRECTED";
-  else if (status === 404) statusLabel = "404 · MISSING SIGNAL";
-  else if (status >= 500) statusLabel = "SERVER / TIMEOUT ERROR";
-
-  let isGhostRoute = false;
+  // Query Wayback Machine availability + CDX earliest timestamp
+  let archiveAvailable = false;
   let archiveUrl: string | null = null;
-  let archiveDate: string | null = null;
+  let closestDate: string | null = null;
+  let firstDate: string | null = null;
 
-  if (status === 404) {
-    try {
-      const wbRes = await fetch(
-        `https://archive.org/wayback/available?url=${encodeURIComponent(targetUrl)}`,
+  try {
+    const availRes = await fetch(
+      `https://archive.org/wayback/available?url=${encodeURIComponent(targetUrl)}`,
+      { cache: "no-store" }
+    );
+    if (availRes.ok) {
+      const availJson = await availRes.json();
+      const closest = availJson?.archived_snapshots?.closest;
+      if (closest?.available && closest?.url) {
+        archiveAvailable = true;
+        archiveUrl = closest.url;
+        closestDate = formatCdxDate(closest.timestamp);
+      }
+    }
+
+    if (archiveAvailable) {
+      const cdxRes = await fetch(
+        `https://web.archive.org/cdx/search/cdx?url=${encodeURIComponent(
+          targetUrl
+        )}&output=json&limit=1&fl=timestamp`,
         { cache: "no-store" }
       );
-      if (wbRes.ok) {
-        const wbData = await wbRes.json();
-        const closest = wbData?.archived_snapshots?.closest;
-        if (closest?.available && closest?.url) {
-          isGhostRoute = true;
-          archiveUrl = closest.url;
-          const ts: string = closest.timestamp || "";
-          if (ts.length >= 8) {
-            archiveDate = `${ts.slice(0, 4)}-${ts.slice(4, 6)}-${ts.slice(6, 8)}`;
-          }
+      if (cdxRes.ok) {
+        const cdxRows = await cdxRes.json();
+        if (Array.isArray(cdxRows) && cdxRows.length > 1 && cdxRows[1]?.[0]) {
+          firstDate = formatCdxDate(String(cdxRows[1][0]));
         }
       }
-    } catch {
-      // Ignore archive lookup failure if Wayback is unreachable
     }
+  } catch {
+    // Archive lookup unavailable
   }
 
-  const payload: ProbeResponse = {
+  const payload: ProbePayload = {
     target: targetUrl,
+    isInternal,
     status,
-    statusLabel,
+    statusText,
     latencyMs,
     redirectTo,
-    isGhostRoute,
-    archiveUrl,
-    archiveDate,
+    checkedAt: new Date().toISOString(),
+    archive: {
+      available: archiveAvailable,
+      url: archiveUrl,
+      closestDate,
+      firstDate,
+    },
   };
 
   return NextResponse.json(payload);
