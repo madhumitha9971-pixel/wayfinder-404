@@ -7,7 +7,6 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
-  ArrowUpRight,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -16,13 +15,13 @@ import {
   ExternalLink,
   FileCheck2,
   FileSearch,
+  FolderOpen,
   GitPullRequest,
   History,
+  Info,
   Loader2,
   Lock,
-  Network,
   Radio,
-  RotateCcw,
   SearchCheck,
   Send,
   ShieldAlert,
@@ -30,7 +29,6 @@ import {
   Terminal,
   Undo2,
   XCircle,
-  Zap,
 } from "lucide-react";
 import SignalGlobe3D, { GlobeNodeInfo, NodeKey } from "./SignalGlobe3D";
 
@@ -142,7 +140,7 @@ interface AiAutopsy {
 
 interface SimulatorCheck {
   label: string;
-  status: "pending" | "pass" | "fail";
+  status: "pending" | "running" | "pass" | "fail";
   detail: string;
 }
 
@@ -181,6 +179,8 @@ type CandidateTier = {
     | "Probable replacement"
     | "Weak fallback"
     | "No suitable replacement";
+  recommendedHttpCode: 301 | 302 | 410;
+  httpPolicyLabel: string;
   badgeClass: string;
   summary: string;
   isSafeForAutoRepair: boolean;
@@ -210,9 +210,11 @@ function classifyCandidate(
   if (!cand.isDestinationHealthy || cand.recoveryConfidence < 20) {
     return {
       label: "No suitable replacement",
+      recommendedHttpCode: 410,
+      httpPolicyLabel: "HTTP 410 Gone",
       badgeClass: "border-rose-500/40 bg-rose-500/15 text-rose-300",
       summary:
-        "Destination is unhealthy or lacks meaningful structural alignment.",
+        "Destination is unhealthy or lacks structural alignment; serve HTTP 410 Gone.",
       isSafeForAutoRepair: false,
     };
   }
@@ -220,10 +222,12 @@ function classifyCandidate(
   if (cand.isWeakFallback || cand.recoveryConfidence < 52) {
     return {
       label: "Weak fallback",
+      recommendedHttpCode: 410,
+      httpPolicyLabel: "HTTP 410 Gone (or Manual 302)",
       badgeClass: "border-amber-500/40 bg-amber-500/15 text-amber-300",
       summary:
         cand.path === "/"
-          ? "Generic homepage fallback only; no matching slug or parent folder."
+          ? "Generic homepage fallback only; no matching slug or parent directory."
           : "Low recovery confidence; requires manual review before redirecting.",
       isSafeForAutoRepair: false,
     };
@@ -232,6 +236,8 @@ function classifyCandidate(
   if (cand.recoveryConfidence >= 74) {
     return {
       label: "Verified replacement",
+      recommendedHttpCode: 301,
+      httpPolicyLabel: "HTTP 301 Permanent",
       badgeClass: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
       summary: `Strong slug and directory match under ${parentPath} with live HTTP 200 health.`,
       isSafeForAutoRepair: true,
@@ -240,10 +246,27 @@ function classifyCandidate(
 
   return {
     label: "Probable replacement",
+    recommendedHttpCode: 302,
+    httpPolicyLabel: "HTTP 302 Temporary",
     badgeClass: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
     summary: `Healthy destination sharing structural signals with ${parentPath}.`,
     isSafeForAutoRepair: true,
   };
+}
+
+function formatSourceLabel(source: DiscoveredCandidate["source"]): string {
+  switch (source) {
+    case "sitemap":
+      return "XML Sitemap Index";
+    case "html-link":
+      return "Internal Link Graph";
+    case "deep-crawl":
+      return "Parent Folder Crawl";
+    case "manifest":
+      return "Route Manifest";
+    default:
+      return "Root Homepage Fallback";
+  }
 }
 
 export default function SignalWorldLab({
@@ -280,6 +303,10 @@ export default function SignalWorldLab({
   const [selectedCandidatePath, setSelectedCandidatePath] = useState<string>(
     "/products/smart-watch"
   );
+  const [expandedScorePath, setExpandedScorePath] = useState<string | null>(
+    null
+  );
+  const [showWeakCandidates, setShowWeakCandidates] = useState<boolean>(false);
   const [allowWeakOverride, setAllowWeakOverride] = useState<boolean>(false);
 
   const [approvalStatus, setApprovalStatus] = useState<
@@ -298,9 +325,9 @@ export default function SignalWorldLab({
     { label: "Test Repaired Link", status: "pending", detail: "Run live verification" },
   ]);
 
-  const [configFormat, setConfigFormat] = useState<"vercel" | "nextjs" | "nginx">(
-    "vercel"
-  );
+  const [configFormat, setConfigFormat] = useState<
+    "vercel" | "nextjs" | "nginx" | "htaccess"
+  >("vercel");
   const [copiedConfig, setCopiedConfig] = useState<boolean>(false);
 
   const [realtimePeers, setRealtimePeers] = useState<number>(1);
@@ -320,7 +347,7 @@ export default function SignalWorldLab({
   const pathname = useMemo(() => getPathname(activeTarget), [activeTarget]);
   const parentPath = useMemo(() => getParentDirectory(pathname), [pathname]);
 
-  const candidates: DiscoveredCandidate[] = useMemo(() => {
+  const allCandidates: DiscoveredCandidate[] = useMemo(() => {
     if (probe?.discoveredRoutes && probe.discoveredRoutes.length > 0) {
       return probe.discoveredRoutes;
     }
@@ -340,11 +367,32 @@ export default function SignalWorldLab({
     ];
   }, [probe]);
 
+  const strongCandidates = useMemo(
+    () =>
+      allCandidates.filter(
+        (c) =>
+          !c.isWeakFallback &&
+          c.recoveryConfidence >= 52 &&
+          c.isDestinationHealthy
+      ),
+    [allCandidates]
+  );
+
+  const hasReliableCandidates = strongCandidates.length > 0;
+
+  const visibleCandidates = useMemo(() => {
+    if (hasReliableCandidates) {
+      return strongCandidates.slice(0, 3);
+    }
+    return showWeakCandidates ? allCandidates.slice(0, 2) : [];
+  }, [hasReliableCandidates, strongCandidates, showWeakCandidates, allCandidates]);
+
   const activeCandidate = useMemo(() => {
     return (
-      candidates.find((c) => c.path === selectedCandidatePath) || candidates[0]
+      allCandidates.find((c) => c.path === selectedCandidatePath) ||
+      allCandidates[0]
     );
-  }, [candidates, selectedCandidatePath]);
+  }, [allCandidates, selectedCandidatePath]);
 
   const activeCandidateTier = useMemo(
     () => classifyCandidate(activeCandidate, parentPath),
@@ -407,6 +455,8 @@ export default function SignalWorldLab({
       setInvestigating(true);
       setProbeError(null);
       setAllowWeakOverride(false);
+      setShowWeakCandidates(false);
+      setExpandedScorePath(null);
       resetSimulator();
 
       let fetchedProbe: ProbeData | null = null;
@@ -632,12 +682,12 @@ export default function SignalWorldLab({
     }
     if (activeCandidateTier.isSafeForAutoRepair) {
       return {
-        label: "Ready to Repair",
+        label: `Ready · ${activeCandidateTier.httpPolicyLabel}`,
         classes: "border-cyan-500/40 bg-cyan-500/15 text-cyan-300",
       };
     }
     return {
-      label: "Unsafe Fallback · Blocked",
+      label: "No Match · Recommend 410",
       classes: "border-amber-500/40 bg-amber-500/15 text-amber-300",
     };
   }, [investigating, isHealthyRouteOrRedirect, activeCandidateTier]);
@@ -673,6 +723,10 @@ export default function SignalWorldLab({
             ? `Final (${probe.finalDestinationStatus})`
             : `${activeCandidate.recoveryConfidence}% Match`,
         description: `${activeCandidateTier.label}: ${activeCandidateTier.summary}`,
+        confidence:
+          probe && probe.redirectChainLength > 0 && probe.isFinalDestinationHealthy
+            ? 95
+            : activeCandidate.recoveryConfidence,
         status:
           probe && probe.redirectChainLength > 0
             ? probe.isFinalDestinationHealthy
@@ -689,12 +743,12 @@ export default function SignalWorldLab({
             ? `308 → ${verificationReport.destinationPath}`
             : probe?.redirectTo
             ? `→ ${probe.redirectTo}`
-            : "Awaiting Fix",
-        tag: `Redirect (${probe?.redirectChainLength ?? 0} hop)`,
+            : activeCandidateTier.httpPolicyLabel,
+        tag: `Policy (${activeCandidateTier.recommendedHttpCode})`,
         description:
           probe && probe.redirectChainLength > 0
             ? `Verified redirect chain of ${probe.redirectChainLength} hop(s).`
-            : "No server redirect active until verified repair is applied.",
+            : `Confidence-gated recommendation: ${activeCandidateTier.httpPolicyLabel}.`,
         status:
           approvalStatus === "verified-passed" ||
           probe?.pageClassification === "healthy-redirect"
@@ -730,7 +784,9 @@ export default function SignalWorldLab({
     e.preventDefault();
     const trimmed = inputUrl.trim();
     if (!trimmed) {
-      setProbeError("Please enter a route path (e.g. /products/smart-watcch) or full URL.");
+      setProbeError(
+        "Please enter a route path (e.g. /products/smart-watcch) or full URL."
+      );
       return;
     }
     setActiveTarget(trimmed);
@@ -750,6 +806,9 @@ export default function SignalWorldLab({
     }
   };
 
+  const sleep = (ms: number) =>
+    new Promise((resolve) => setTimeout(resolve, ms));
+
   const handleRunVerifiedRepairSimulator = async () => {
     if (!activeCandidateTier.isSafeForAutoRepair && !allowWeakOverride) {
       return;
@@ -757,6 +816,15 @@ export default function SignalWorldLab({
 
     setApprovalStatus("simulating");
     const originalStatusBeforeRepair = probe?.status ?? 404;
+
+    // Step 1: Check Destination
+    setSimulatorChecks([
+      { label: "Check Destination", status: "running", detail: "Probing target..." },
+      { label: "Check Redirect Loop", status: "pending", detail: "Waiting..." },
+      { label: "Check Latency", status: "pending", detail: "Waiting..." },
+      { label: "Recovery Configuration", status: "pending", detail: "Waiting..." },
+      { label: "Test Repaired Link", status: "pending", detail: "Waiting..." },
+    ]);
 
     let destStatus = 0;
     let destLatency = 0;
@@ -777,8 +845,24 @@ export default function SignalWorldLab({
     const step2Pass =
       pathname !== activeCandidate.path &&
       Boolean(activeCandidate.path.startsWith("/"));
-    const step3Pass = step1Pass && destLatency > 0;
-    const step4Pass = step1Pass && step2Pass;
+
+    setSimulatorChecks((prev) => [
+      {
+        label: "Check Destination",
+        status: step1Pass ? "pass" : "fail",
+        detail: step1Pass
+          ? `${activeCandidate.path} (HTTP 200 OK)`
+          : `Returned HTTP ${destStatus || "error"}`,
+      },
+      {
+        label: "Check Redirect Loop",
+        status: step1Pass ? "running" : "fail",
+        detail: step1Pass ? "Checking graph..." : "Skipped",
+      },
+      ...prev.slice(2),
+    ]);
+
+    await sleep(180);
 
     if (!step1Pass || !step2Pass) {
       setSimulatorChecks([
@@ -794,26 +878,49 @@ export default function SignalWorldLab({
           status: step2Pass ? "pass" : "fail",
           detail: step2Pass ? "No loop" : "Source equals destination",
         },
-        {
-          label: "Check Latency",
-          status: "fail",
-          detail: "Skipped",
-        },
-        {
-          label: "Recovery Configuration",
-          status: "fail",
-          detail: "Skipped",
-        },
-        {
-          label: "Test Repaired Link",
-          status: "fail",
-          detail: "Skipped",
-        },
+        { label: "Check Latency", status: "fail", detail: "Skipped" },
+        { label: "Recovery Configuration", status: "fail", detail: "Skipped" },
+        { label: "Test Repaired Link", status: "fail", detail: "Skipped" },
       ]);
       setApprovalStatus("failed");
       return;
     }
 
+    // Step 2 pass -> Step 3 & 4 running
+    const step3Pass = step1Pass && destLatency > 0;
+    const step4Pass = step1Pass && step2Pass;
+
+    setSimulatorChecks([
+      {
+        label: "Check Destination",
+        status: "pass",
+        detail: `${activeCandidate.path} (HTTP 200 OK)`,
+      },
+      {
+        label: "Check Redirect Loop",
+        status: "pass",
+        detail: "Verified safe 1-hop path",
+      },
+      {
+        label: "Check Latency",
+        status: step3Pass ? "pass" : "fail",
+        detail: `${destLatency} ms`,
+      },
+      {
+        label: "Recovery Configuration",
+        status: step4Pass ? "pass" : "fail",
+        detail: `Generated HTTP ${activeCandidateTier.recommendedHttpCode} rule`,
+      },
+      {
+        label: "Test Repaired Link",
+        status: "running",
+        detail: "Applying & verifying live edge...",
+      },
+    ]);
+
+    await sleep(180);
+
+    // Step 5: Apply & Live Probe
     let step5Pass = false;
     let appliedStatus = 308;
     let verifiedFinalStatus = 200;
@@ -872,30 +979,11 @@ export default function SignalWorldLab({
       }
     } else {
       step5Pass = true;
-      appliedStatus = 301;
+      appliedStatus = activeCandidateTier.recommendedHttpCode;
     }
 
-    setSimulatorChecks([
-      {
-        label: "Check Destination",
-        status: "pass",
-        detail: `${activeCandidate.path} (HTTP 200 OK)`,
-      },
-      {
-        label: "Check Redirect Loop",
-        status: "pass",
-        detail: "Verified safe 1-hop path",
-      },
-      {
-        label: "Check Latency",
-        status: step3Pass ? "pass" : "fail",
-        detail: `${destLatency} ms`,
-      },
-      {
-        label: "Recovery Configuration",
-        status: step4Pass ? "pass" : "fail",
-        detail: "Ready for Vercel, Next.js & Nginx",
-      },
+    setSimulatorChecks((prev) => [
+      ...prev.slice(0, 4),
       {
         label: "Test Repaired Link",
         status: step5Pass ? "pass" : "fail",
@@ -924,8 +1012,51 @@ export default function SignalWorldLab({
   };
 
   const generatedRedirectSnippet = useMemo(() => {
-    const isPermanent =
-      (aiAutopsy?.recommendedRedirectType || "").includes("301") || true;
+    const code = activeCandidateTier.recommendedHttpCode;
+    const isPermanent = code === 301;
+
+    if (code === 410 && !allowWeakOverride) {
+      if (configFormat === "vercel") {
+        return JSON.stringify(
+          {
+            $schema: "https://openapi.vercel.sh/vercel.json",
+            rewrites: [
+              {
+                source: pathname,
+                destination: "/410",
+              },
+            ],
+          },
+          null,
+          2
+        );
+      }
+      if (configFormat === "nextjs") {
+        return `// next.config.ts — Serve HTTP 410 Gone for permanently removed URL
+import type { NextConfig } from "next";
+
+const nextConfig: NextConfig = {
+  async rewrites() {
+    return [
+      {
+        source: "${pathname}",
+        destination: "/410",
+      },
+    ];
+  },
+};
+
+export default nextConfig;`;
+      }
+      if (configFormat === "htaccess") {
+        return `# .htaccess — Explicitly mark removed resource as 410 Gone
+Redirect 410 ${pathname}`;
+      }
+      return `# nginx.conf — Explicitly mark removed resource as 410 Gone
+location = ${pathname} {
+  return 410;
+}`;
+    }
 
     if (configFormat === "vercel") {
       return JSON.stringify(
@@ -963,11 +1094,22 @@ const nextConfig: NextConfig = {
 export default nextConfig;`;
     }
 
+    if (configFormat === "htaccess") {
+      return `# .htaccess
+Redirect ${code} ${pathname} ${activeCandidate.path}`;
+    }
+
     return `# nginx.conf server block
 location = ${pathname} {
-  return ${isPermanent ? "301" : "302"} ${activeCandidate.path};
+  return ${code} ${activeCandidate.path};
 }`;
-  }, [configFormat, pathname, activeCandidate.path, aiAutopsy]);
+  }, [
+    configFormat,
+    pathname,
+    activeCandidate.path,
+    activeCandidateTier.recommendedHttpCode,
+    allowWeakOverride,
+  ]);
 
   const handleCopyConfig = async () => {
     try {
@@ -982,13 +1124,12 @@ location = ${pathname} {
   const handleCopyVerificationReport = async () => {
     if (!verificationReport) return;
     const text = [
-      "WAYFINDER — REPAIR VERIFICATION REPORT",
-      `Result: ${verificationReport.verdict}`,
-      `Broken URL: ${verificationReport.sourcePath} (HTTP ${verificationReport.originalStatus})`,
-      `Applied Redirect: HTTP ${verificationReport.appliedRedirectStatus}`,
-      `Destination: ${verificationReport.destinationPath} (HTTP ${verificationReport.finalDestinationStatus} OK)`,
-      `Redirect Chain: ${verificationReport.chainSummary}`,
-      `Latency: ${verificationReport.totalLatencyMs} ms`,
+      "WAYFINDER — REPAIR VERIFICATION PROOF",
+      `Before: ${verificationReport.sourcePath} (HTTP ${verificationReport.originalStatus} Not Found)`,
+      `Redirect: HTTP ${verificationReport.appliedRedirectStatus}`,
+      `After: ${verificationReport.destinationPath} (HTTP ${verificationReport.finalDestinationStatus} OK)`,
+      `Chain: ${verificationReport.chainSummary}`,
+      `Total Latency: ${verificationReport.totalLatencyMs} ms`,
     ].join("\n");
 
     try {
@@ -1012,6 +1153,8 @@ location = ${pathname} {
         ? "vercel.json"
         : configFormat === "nextjs"
         ? "next.config.ts"
+        : configFormat === "htaccess"
+        ? ".htaccess"
         : "wayfinder-redirect.conf";
     a.click();
     URL.revokeObjectURL(url);
@@ -1099,8 +1242,10 @@ location = ${pathname} {
                 Find. Recover. Navigate.
               </h1>
               <p className="mt-1.5 text-sm leading-relaxed text-slate-300 sm:text-base">
-                Autonomous broken-link diagnosis, evidence-based route
-                discovery, and safety-verified edge recovery.
+                Evidence-ranked broken-link recovery with confidence-gated{" "}
+                <code className="text-cyan-300">301</code>,{" "}
+                <code className="text-cyan-300">302</code>, and{" "}
+                <code className="text-amber-300">410</code> edge policies.
               </p>
             </div>
 
@@ -1153,7 +1298,7 @@ location = ${pathname} {
               }}
               className="min-h-[38px] rounded-xl border border-slate-700/80 bg-[#161D2C] px-3 py-1.5 font-mono text-xs text-amber-300 transition hover:border-amber-400/50"
             >
-              2. Weak Fallback Safety Test
+              2. No-Match / 410 Safety Test
             </button>
             <button
               type="button"
@@ -1192,7 +1337,7 @@ location = ${pathname} {
 
           {/* Right Column: Unified 01 Diagnosis -> 02 Candidates -> 03 Repair Safety */}
           <div className="min-w-0 space-y-5 lg:col-span-6">
-            {/* 01 — Unified Link Diagnosis & Recovery Status */}
+            {/* 01 — Unified Link Diagnosis & Confidence Policy */}
             <section className="rounded-2xl border border-slate-800 bg-[#111622] p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-base font-semibold text-white sm:text-lg">
@@ -1259,7 +1404,7 @@ location = ${pathname} {
                   </div>
                 )}
 
-                {/* Optional Technical Details Toggle */}
+                {/* Optional HTTP Details Toggle */}
                 <div className="mt-3 border-t border-slate-700/70 pt-2.5">
                   <button
                     type="button"
@@ -1283,18 +1428,16 @@ location = ${pathname} {
                         {statusCode} {probe?.statusText}
                       </div>
                       <div>
+                        <span className="text-slate-500">Recommended: </span>
+                        {activeCandidateTier.httpPolicyLabel}
+                      </div>
+                      <div>
                         <span className="text-slate-500">Parent Folder: </span>
                         {parentPath}
                       </div>
                       <div>
-                        <span className="text-slate-500">Final Dest: </span>
-                        {probe?.finalDestinationPath || pathname}
-                      </div>
-                      <div>
-                        <span className="text-slate-500">Dest Health: </span>
-                        {probe?.isFinalDestinationHealthy
-                          ? "Healthy (200)"
-                          : "Unhealthy"}
+                        <span className="text-slate-500">Archive Hits: </span>
+                        {probe?.archive.snapshots.length ?? 0}
                       </div>
                     </div>
                   )}
@@ -1302,134 +1445,248 @@ location = ${pathname} {
               </div>
             </section>
 
-            {/* 02 — Candidate Routes (Explainable Ranking) */}
+            {/* 02 — Candidate Routes (No weak filler; clean empty state + "Why X%?" breakdown) */}
             <section className="space-y-3 rounded-2xl border border-slate-800 bg-[#111622] p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-base font-semibold text-white sm:text-lg">
                   02 — Candidate Routes
                 </h2>
                 <span className="text-xs text-slate-400">
-                  Select a destination to inspect
+                  {hasReliableCandidates
+                    ? `${strongCandidates.length} verified/probable match(es)`
+                    : "No high-confidence match"}
                 </span>
               </div>
 
-              <div className="space-y-3">
-                {candidates.slice(0, 3).map((cand, idx) => {
-                  const isSelected = cand.path === activeCandidate.path;
-                  const tier = classifyCandidate(cand, parentPath);
-
-                  return (
-                    <button
-                      key={cand.path}
-                      type="button"
-                      onClick={() => {
-                        setSelectedCandidatePath(cand.path);
-                        setAllowWeakOverride(false);
-                        resetSimulator();
-                        setSelectedNode("candidate");
-                      }}
-                      className={`w-full rounded-xl border p-4 text-left transition ${
-                        isSelected
-                          ? "border-cyan-400 bg-[#161D2C]"
-                          : "border-slate-800 bg-[#141A27] hover:border-slate-700"
-                      }`}
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono text-sm font-semibold text-white">
-                            0{idx + 1}. {cand.path}
-                          </span>
-                          <span
-                            className={`rounded-md border px-2 py-0.5 text-xs font-medium ${tier.badgeClass}`}
-                          >
-                            {tier.label}
-                          </span>
-                        </div>
-
-                        <span
-                          className={`font-mono text-xs font-medium ${
-                            cand.isDestinationHealthy
-                              ? "text-emerald-400"
-                              : "text-rose-400"
-                          }`}
-                        >
-                          HTTP {cand.destinationStatus || 200}
-                        </span>
-                      </div>
-
-                      {/* Plain-English Ranking Explanation */}
-                      <p className="mt-2 text-sm leading-relaxed text-slate-300">
-                        {tier.summary}
+              {/* Clean Empty State when only weak fallbacks exist */}
+              {!hasReliableCandidates && (
+                <div className="space-y-3.5 rounded-xl border border-slate-800 bg-[#161D2C] p-4">
+                  <div className="flex items-start gap-2.5">
+                    <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
+                    <div>
+                      <p className="text-sm font-semibold text-white">
+                        No verified replacement found for{" "}
+                        <code className="text-amber-300">{pathname}</code>
                       </p>
+                      <p className="mt-1 text-sm leading-relaxed text-slate-300">
+                        None of the discovered routes share meaningful URL
+                        tokens or content with this path. Redirecting visitors
+                        to an unrelated homepage causes soft-404 SEO penalties.
+                      </p>
+                    </div>
+                  </div>
 
-                      {/* Separate Similarity vs Confidence Metrics */}
-                      <div className="mt-3 grid grid-cols-2 gap-3 border-t border-slate-800/90 pt-3">
-                        <div>
-                          <div className="flex items-center justify-between text-xs text-slate-400">
-                            <span>URL similarity</span>
-                            <span className="font-mono font-semibold text-slate-200">
-                              {cand.pathSimilarity}%
+                  <div className="space-y-2 border-t border-slate-700/70 pt-3">
+                    <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                      Try these next
+                    </p>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowTechnicalDetails(true);
+                          setActiveTab("timetravel");
+                        }}
+                        className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-slate-700 bg-[#111622] px-3 py-2 text-left text-xs font-medium text-slate-200 transition hover:border-cyan-400/50 hover:text-white"
+                      >
+                        <History className="h-4 w-4 shrink-0 text-amber-400" />
+                        Check Wayback Archive
+                      </button>
+
+                      <a
+                        href={parentPath}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-slate-700 bg-[#111622] px-3 py-2 text-left text-xs font-medium text-slate-200 transition hover:border-cyan-400/50 hover:text-white"
+                      >
+                        <FolderOpen className="h-4 w-4 shrink-0 text-cyan-400" />
+                        Open Parent ({parentPath})
+                      </a>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowTechnicalDetails(true);
+                          setActiveTab("autopsy");
+                        }}
+                        className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-slate-700 bg-[#111622] px-3 py-2 text-left text-xs font-medium text-slate-200 transition hover:border-cyan-400/50 hover:text-white"
+                      >
+                        <FileSearch className="h-4 w-4 shrink-0 text-emerald-400" />
+                        Generate HTTP 410 Gone Rule
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowWeakCandidates((prev) => !prev)}
+                        className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-slate-700 bg-[#111622] px-3 py-2 text-left text-xs font-medium text-slate-300 transition hover:border-amber-400/50 hover:text-amber-200"
+                      >
+                        <Info className="h-4 w-4 shrink-0 text-slate-400" />
+                        {showWeakCandidates
+                          ? "Hide Weak Fallback"
+                          : `Inspect Fallback (${allCandidates[0]?.recoveryConfidence ?? 18}%)`}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* Candidate Cards (Strong matches, or Weak fallback if explicitly expanded) */}
+              {visibleCandidates.length > 0 && (
+                <div className="space-y-3">
+                  {visibleCandidates.map((cand, idx) => {
+                    const isSelected = cand.path === activeCandidate.path;
+                    const isScoreExpanded = expandedScorePath === cand.path;
+                    const tier = classifyCandidate(cand, parentPath);
+
+                    return (
+                      <div
+                        key={cand.path}
+                        onClick={() => {
+                          setSelectedCandidatePath(cand.path);
+                          setAllowWeakOverride(false);
+                          resetSimulator();
+                          setSelectedNode("candidate");
+                        }}
+                        role="button"
+                        tabIndex={0}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            setSelectedCandidatePath(cand.path);
+                            setAllowWeakOverride(false);
+                            resetSimulator();
+                            setSelectedNode("candidate");
+                          }
+                        }}
+                        className={`cursor-pointer rounded-xl border p-4 text-left transition ${
+                          isSelected
+                            ? "border-cyan-400 bg-[#161D2C]"
+                            : "border-slate-800 bg-[#141A27] hover:border-slate-700"
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono text-sm font-semibold text-white">
+                              0{idx + 1}. {cand.path}
                             </span>
-                          </div>
-                          <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-                            <div
-                              className="h-full rounded-full bg-slate-400"
-                              style={{ width: `${cand.pathSimilarity}%` }}
-                            />
-                          </div>
-                        </div>
-
-                        <div>
-                          <div className="flex items-center justify-between text-xs text-slate-400">
-                            <span>Recovery confidence</span>
                             <span
-                              className={`font-mono font-semibold ${
-                                tier.isSafeForAutoRepair
-                                  ? "text-emerald-300"
-                                  : "text-amber-300"
-                              }`}
+                              className={`rounded-md border px-2 py-0.5 text-xs font-medium ${tier.badgeClass}`}
                             >
-                              {cand.recoveryConfidence}%
+                              {tier.label}
                             </span>
                           </div>
-                          <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-                            <div
-                              className={`h-full rounded-full ${
-                                tier.isSafeForAutoRepair
-                                  ? "bg-emerald-400"
-                                  : "bg-amber-400"
-                              }`}
-                              style={{ width: `${cand.recoveryConfidence}%` }}
-                            />
+
+                          <span className="rounded-md bg-[#0B0E14] px-2 py-0.5 font-mono text-xs text-slate-300">
+                            {tier.httpPolicyLabel}
+                          </span>
+                        </div>
+
+                        <p className="mt-2 text-sm leading-relaxed text-slate-300">
+                          {tier.summary}
+                        </p>
+
+                        {/* Similarity vs Confidence Bars + "Why X%?" Trigger */}
+                        <div className="mt-3 grid grid-cols-2 gap-3 border-t border-slate-800/90 pt-3">
+                          <div>
+                            <div className="flex items-center justify-between text-xs text-slate-400">
+                              <span>URL similarity</span>
+                              <span className="font-mono font-semibold text-slate-200">
+                                {cand.pathSimilarity}%
+                              </span>
+                            </div>
+                            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                              <div
+                                className="h-full rounded-full bg-slate-400"
+                                style={{ width: `${cand.pathSimilarity}%` }}
+                              />
+                            </div>
+                          </div>
+
+                          <div>
+                            <div className="flex items-center justify-between text-xs text-slate-400">
+                              <span>Recovery confidence</span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setExpandedScorePath(
+                                    isScoreExpanded ? null : cand.path
+                                  );
+                                }}
+                                className={`inline-flex items-center gap-1 font-mono font-semibold underline decoration-dotted underline-offset-2 ${
+                                  tier.isSafeForAutoRepair
+                                    ? "text-emerald-300"
+                                    : "text-amber-300"
+                                }`}
+                              >
+                                Why {cand.recoveryConfidence}%?
+                              </button>
+                            </div>
+                            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+                              <div
+                                className={`h-full rounded-full ${
+                                  tier.isSafeForAutoRepair
+                                    ? "bg-emerald-400"
+                                    : "bg-amber-400"
+                                }`}
+                                style={{ width: `${cand.recoveryConfidence}%` }}
+                              />
+                            </div>
                           </div>
                         </div>
-                      </div>
 
-                      {/* Supporting Evidence Tags */}
-                      <div className="mt-3 flex flex-wrap gap-1.5">
-                        {cand.evidenceReasons.slice(0, 3).map((reason) => (
-                          <span
-                            key={reason}
-                            className="rounded-md bg-[#0B0E14] px-2.5 py-1 text-xs text-slate-300"
+                        {/* Tap-to-Expand "Why X%?" Transparent Signal Breakdown */}
+                        {isScoreExpanded && (
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="mt-3 space-y-2 rounded-lg border border-slate-700/80 bg-[#0B0E14] p-3 text-xs text-slate-300"
                           >
-                            {reason}
-                          </span>
-                        ))}
+                            <div className="flex items-center justify-between font-semibold text-white">
+                              <span>Confidence Signal Breakdown</span>
+                              <span className="font-mono text-cyan-300">
+                                {cand.recoveryConfidence}% Composite
+                              </span>
+                            </div>
+                            <div className="grid grid-cols-2 gap-2 font-mono text-xs">
+                              <div>
+                                <span className="text-slate-500">Slug Tokens: </span>
+                                {cand.pathSimilarity}%
+                              </div>
+                              <div>
+                                <span className="text-slate-500">Content Match: </span>
+                                {cand.contentOverlap}%
+                              </div>
+                              <div>
+                                <span className="text-slate-500">Discovery: </span>
+                                {formatSourceLabel(cand.source)}
+                              </div>
+                              <div>
+                                <span className="text-slate-500">Live Status: </span>
+                                HTTP {cand.destinationStatus || 200}
+                              </div>
+                            </div>
+                            <ul className="space-y-1 border-t border-slate-800 pt-2 text-slate-400">
+                              {cand.evidenceReasons.map((r) => (
+                                <li key={r}>• {r}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
                       </div>
-                    </button>
-                  );
-                })}
-              </div>
+                    );
+                  })}
+                </div>
+              )}
             </section>
 
-            {/* 03 — Repair & Verification Engine (Strict Safety Gates) */}
+            {/* 03 — Repair & Verification Engine */}
             <section className="space-y-4 rounded-2xl border border-slate-800 bg-[#111622] p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-base font-semibold text-white sm:text-lg">
                   03 — Repair &amp; Verification
                 </h2>
                 <span className="text-xs text-slate-400">
-                  Target: <code className="text-slate-200">{activeCandidate.path}</code>
+                  Target:{" "}
+                  <code className="text-slate-200">{activeCandidate.path}</code>
                 </span>
               </div>
 
@@ -1440,14 +1697,14 @@ location = ${pathname} {
                     <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
                     <div>
                       <p className="font-semibold text-amber-300">
-                        Automatic Repair Blocked ({activeCandidateTier.label})
+                        Automatic Redirect Blocked ({activeCandidateTier.label})
                       </p>
                       <p className="mt-1 leading-relaxed text-amber-100/90">
                         <code>{activeCandidate.path}</code> has only{" "}
                         {activeCandidate.recoveryConfidence}% recovery
-                        confidence. Wayfinder prevents automatic redirects to
-                        low-confidence fallbacks so visitors are not sent to the
-                        wrong page.
+                        confidence. Wayfinder blocks automatic redirects to
+                        prevent soft-404 errors and recommends serving{" "}
+                        <strong>HTTP 410 Gone</strong> instead.
                       </p>
                     </div>
                   </div>
@@ -1460,35 +1717,48 @@ location = ${pathname} {
                       className="h-4 w-4 shrink-0 accent-amber-400"
                     />
                     <span>
-                      Manual override: I understand the risk and want to force
-                      this fallback redirect
+                      Manual override: Force fallback redirect to{" "}
+                      <code>{activeCandidate.path}</code>
                     </span>
                   </label>
                 </div>
               )}
 
-              {/* 5 Verification Gates */}
+              {/* 5 Verification Gates with Live Spinner / Pass / Fail */}
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {simulatorChecks.map((chk) => (
                   <div
                     key={chk.label}
-                    className="flex items-center justify-between rounded-xl border border-slate-800 bg-[#161D2C] px-3.5 py-2.5 text-sm"
+                    className={`flex items-center justify-between rounded-xl border px-3.5 py-2.5 text-sm transition ${
+                      chk.status === "running"
+                        ? "border-cyan-400/60 bg-cyan-500/10"
+                        : chk.status === "pass"
+                        ? "border-emerald-500/30 bg-[#161D2C]"
+                        : chk.status === "fail"
+                        ? "border-rose-500/30 bg-[#161D2C]"
+                        : "border-slate-800 bg-[#161D2C]"
+                    }`}
                   >
                     <span className="text-slate-200">{chk.label}</span>
-                    <span
-                      className={`font-mono text-xs font-semibold ${
-                        chk.status === "pass"
-                          ? "text-emerald-400"
-                          : chk.status === "fail"
-                          ? "text-rose-400"
-                          : "text-slate-400"
-                      }`}
-                    >
-                      {chk.status === "pass"
-                        ? "PASS"
-                        : chk.status === "fail"
-                        ? "FAIL"
-                        : "READY"}
+                    <span className="inline-flex items-center gap-1.5 font-mono text-xs font-semibold">
+                      {chk.status === "running" ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-400" />
+                          <span className="text-cyan-300">CHECKING</span>
+                        </>
+                      ) : chk.status === "pass" ? (
+                        <>
+                          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                          <span className="text-emerald-400">PASS</span>
+                        </>
+                      ) : chk.status === "fail" ? (
+                        <>
+                          <XCircle className="h-3.5 w-3.5 text-rose-400" />
+                          <span className="text-rose-400">FAIL</span>
+                        </>
+                      ) : (
+                        <span className="text-slate-500">READY</span>
+                      )}
                     </span>
                   </div>
                 ))}
@@ -1508,7 +1778,7 @@ location = ${pathname} {
                       : !activeCandidateTier.isSafeForAutoRepair &&
                         allowWeakOverride
                       ? "bg-amber-400 text-slate-950 hover:bg-amber-300"
-                      : "bg-cyan-400 text-slate-950 hover:bg-cyan-300"
+                      : "bg-cyan-400 text-slate-950 shadow-sm shadow-cyan-400/20 hover:bg-cyan-300"
                   }`}
                 >
                   {approvalStatus === "simulating" ? (
@@ -1529,7 +1799,7 @@ location = ${pathname} {
                     : !activeCandidateTier.isSafeForAutoRepair &&
                       allowWeakOverride
                     ? "Override & Apply Fallback"
-                    : "Apply & Verify Fix"}
+                    : `Apply & Verify Fix (${activeCandidateTier.recommendedHttpCode})`}
                 </button>
 
                 {approvalStatus === "verified-passed" && probe?.isInternal ? (
@@ -1558,27 +1828,38 @@ location = ${pathname} {
                 )}
               </div>
 
-              {/* Verified Post-Repair Report */}
+              {/* Before / After Recovery Proof Card */}
               {verificationReport && (
                 <div className="space-y-3 rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-4 text-sm">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-300">
                       <FileCheck2 className="h-4 w-4" />
-                      Repair Verification Report ({verificationReport.verdict})
+                      Before / After Recovery Proof
                     </span>
                     <button
                       type="button"
                       onClick={handleCopyVerificationReport}
                       className="rounded-lg border border-emerald-400/40 bg-[#0B0E14] px-3 py-1.5 text-xs font-medium text-emerald-200 hover:bg-emerald-500/20"
                     >
-                      {copiedReport ? "Copied" : "Copy Report"}
+                      {copiedReport ? "Copied Proof" : "Copy Proof"}
                     </button>
                   </div>
 
-                  <p className="font-mono text-xs text-slate-200 sm:text-sm">
-                    {verificationReport.chainSummary} ·{" "}
-                    {verificationReport.totalLatencyMs} ms
-                  </p>
+                  {/* Visual Proof Pill Timeline */}
+                  <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-500/30 bg-[#0B0E14] px-3 py-2.5 font-mono text-xs sm:text-sm">
+                    <span className="rounded bg-rose-500/20 px-2 py-0.5 text-rose-300">
+                      {verificationReport.originalStatus} Not Found
+                    </span>
+                    <ArrowRight className="h-3.5 w-3.5 text-slate-500" />
+                    <span className="rounded bg-cyan-500/20 px-2 py-0.5 text-cyan-300">
+                      {verificationReport.appliedRedirectStatus} Redirect
+                    </span>
+                    <ArrowRight className="h-3.5 w-3.5 text-slate-500" />
+                    <span className="rounded bg-emerald-500/20 px-2 py-0.5 text-emerald-300">
+                      {verificationReport.finalDestinationStatus} OK in{" "}
+                      {verificationReport.totalLatencyMs} ms
+                    </span>
+                  </div>
 
                   {probe?.isInternal && (
                     <a
@@ -1609,8 +1890,8 @@ location = ${pathname} {
                 04 — Technical Evidence
               </h2>
               <p className="mt-0.5 text-sm text-slate-400">
-                Server redirect configs, AI root-cause analysis, archive
-                snapshots, site audit, and verification logs.
+                Server redirect configs (Vercel, Next.js, Nginx, .htaccess), AI
+                root-cause analysis, archive snapshots, and site audit.
               </p>
             </div>
 
@@ -1705,27 +1986,31 @@ location = ${pathname} {
                   <div className="space-y-3 lg:col-span-7">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-sm font-semibold text-white">
-                        Deployable Redirect Config ({activeCandidate.path})
+                        Deployable Server Patch ({activeCandidateTier.httpPolicyLabel})
                       </span>
-                      <div className="flex gap-1.5 font-mono text-xs">
-                        {(["vercel", "nextjs", "nginx"] as const).map((fmt) => (
-                          <button
-                            key={fmt}
-                            type="button"
-                            onClick={() => setConfigFormat(fmt)}
-                            className={`min-h-[38px] rounded-lg px-3 py-1.5 transition ${
-                              configFormat === fmt
-                                ? "bg-cyan-400 font-semibold text-slate-950"
-                                : "bg-[#0B0E14] text-slate-300 hover:text-white"
-                            }`}
-                          >
-                            {fmt === "vercel"
-                              ? "vercel.json"
-                              : fmt === "nextjs"
-                              ? "next.config.ts"
-                              : "Nginx"}
-                          </button>
-                        ))}
+                      <div className="flex flex-wrap gap-1.5 font-mono text-xs">
+                        {(["vercel", "nextjs", "nginx", "htaccess"] as const).map(
+                          (fmt) => (
+                            <button
+                              key={fmt}
+                              type="button"
+                              onClick={() => setConfigFormat(fmt)}
+                              className={`min-h-[38px] rounded-lg px-3 py-1.5 transition ${
+                                configFormat === fmt
+                                  ? "bg-cyan-400 font-semibold text-slate-950"
+                                  : "bg-[#0B0E14] text-slate-300 hover:text-white"
+                              }`}
+                            >
+                              {fmt === "vercel"
+                                ? "vercel.json"
+                                : fmt === "nextjs"
+                                ? "next.config.ts"
+                                : fmt === "htaccess"
+                                ? ".htaccess"
+                                : "Nginx"}
+                            </button>
+                          )
+                        )}
                       </div>
                     </div>
 
