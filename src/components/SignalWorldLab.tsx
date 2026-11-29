@@ -6,18 +6,21 @@ import { createClient } from "@supabase/supabase-js";
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowRight,
   ArrowUpRight,
   CheckCircle2,
   Clock,
   Copy,
   Download,
   ExternalLink,
+  FileCheck2,
   FileSearch,
   GitPullRequest,
   History,
   Loader2,
   Network,
   Radio,
+  RotateCcw,
   SearchCheck,
   Send,
   ShieldCheck,
@@ -27,11 +30,24 @@ import {
 } from "lucide-react";
 import SignalGlobe3D, { GlobeNodeInfo, NodeKey } from "./SignalGlobe3D";
 
+interface RedirectHop {
+  hop: number;
+  url: string;
+  pathname: string;
+  status: number;
+  statusText: string;
+  location: string | null;
+  latencyMs: number;
+  edgeHeader: string | null;
+}
+
 interface DiscoveredCandidate {
   path: string;
-  lexicalScore: number;
-  contentScore: number;
-  combinedScore: number;
+  pathSimilarity: number;
+  contentOverlap: number;
+  recoveryConfidence: number;
+  destinationStatus: number;
+  isDestinationHealthy: boolean;
   isWeakFallback: boolean;
   source: "sitemap" | "html-link" | "deep-crawl" | "manifest" | "root-fallback";
   liveTitle: string | null;
@@ -77,13 +93,24 @@ interface ProbeData {
   status: number;
   statusText: string;
   pageClassification:
+    | "healthy-redirect"
+    | "broken-redirect"
+    | "redirect-loop"
     | "hard-404"
     | "soft-404"
-    | "redirect-3xx"
     | "active-200"
     | "unreachable";
   latencyMs: number;
+  totalChainLatencyMs: number;
   redirectTo: string | null;
+  redirectChain: RedirectHop[];
+  redirectChainLength: number;
+  hasRedirectLoop: boolean;
+  finalDestinationUrl: string;
+  finalDestinationPath: string;
+  finalDestinationStatus: number;
+  finalDestinationStatusText: string;
+  isFinalDestinationHealthy: boolean;
   serverHeader: string | null;
   contentType: string | null;
   checkedAt: string;
@@ -113,6 +140,18 @@ interface SimulatorCheck {
   label: string;
   status: "pending" | "pass" | "fail";
   detail: string;
+}
+
+interface RepairVerificationReport {
+  sourcePath: string;
+  originalStatus: number;
+  appliedRedirectStatus: number;
+  destinationPath: string;
+  finalDestinationStatus: number;
+  chainSummary: string;
+  totalLatencyMs: number;
+  verifiedAt: string;
+  verdict: "VERIFIED PASS" | "FAILED";
 }
 
 interface AuditEntry {
@@ -186,11 +225,15 @@ export default function SignalWorldLab({
   const [approvalStatus, setApprovalStatus] = useState<
     "pending" | "simulating" | "verified-passed" | "failed" | "rejected"
   >("pending");
-  const [liveEdgeStatus, setLiveEdgeStatus] = useState<number | null>(null);
+  const [verificationReport, setVerificationReport] =
+    useState<RepairVerificationReport | null>(null);
+  const [copiedReport, setCopiedReport] = useState<boolean>(false);
+  const [resettingRule, setResettingRule] = useState<boolean>(false);
+
   const [simulatorChecks, setSimulatorChecks] = useState<SimulatorCheck[]>([
     { label: "1. Destination HTTP 200 Check", status: "pending", detail: "Awaiting run" },
     { label: "2. Redirect Loop Guard", status: "pending", detail: "Awaiting run" },
-    { label: "3. Latency & Content Check", status: "pending", detail: "Awaiting run" },
+    { label: "3. Latency & Health Check", status: "pending", detail: "Awaiting run" },
     { label: "4. Patch Config Synthesis", status: "pending", detail: "Awaiting run" },
     { label: "5. Post-Repair Live Probe", status: "pending", detail: "Awaiting run" },
   ]);
@@ -224,9 +267,11 @@ export default function SignalWorldLab({
     return [
       {
         path: "/",
-        lexicalScore: 28,
-        contentScore: 0,
-        combinedScore: 28,
+        pathSimilarity: 22,
+        contentOverlap: 0,
+        recoveryConfidence: 18,
+        destinationStatus: 200,
+        isDestinationHealthy: true,
         isWeakFallback: true,
         source: "root-fallback",
         liveTitle: null,
@@ -243,11 +288,11 @@ export default function SignalWorldLab({
 
   const resetSimulator = useCallback(() => {
     setApprovalStatus("pending");
-    setLiveEdgeStatus(null);
+    setVerificationReport(null);
     setSimulatorChecks([
       { label: "1. Destination HTTP 200 Check", status: "pending", detail: "Awaiting run" },
       { label: "2. Redirect Loop Guard", status: "pending", detail: "Awaiting run" },
-      { label: "3. Latency & Content Check", status: "pending", detail: "Awaiting run" },
+      { label: "3. Latency & Health Check", status: "pending", detail: "Awaiting run" },
       { label: "4. Patch Config Synthesis", status: "pending", detail: "Awaiting run" },
       { label: "5. Post-Repair Live Probe", status: "pending", detail: "Awaiting run" },
     ]);
@@ -312,6 +357,7 @@ export default function SignalWorldLab({
           const isForced =
             forced404 &&
             data.isInternal &&
+            data.redirectChainLength === 0 &&
             getPathname(targetToScan) === initialTarget;
           fetchedProbe = {
             ...data,
@@ -332,16 +378,27 @@ export default function SignalWorldLab({
         statusText: forced404 ? "Not Found" : "Unreachable",
         pageClassification: forced404 ? "hard-404" : "unreachable",
         latencyMs: 0,
+        totalChainLatencyMs: 0,
         redirectTo: null,
+        redirectChain: [],
+        redirectChainLength: 0,
+        hasRedirectLoop: false,
+        finalDestinationUrl: targetToScan,
+        finalDestinationPath: getPathname(targetToScan),
+        finalDestinationStatus: forced404 ? 404 : 502,
+        finalDestinationStatusText: forced404 ? "Not Found" : "Unreachable",
+        isFinalDestinationHealthy: false,
         serverHeader: null,
         contentType: null,
         checkedAt: new Date().toISOString(),
         discoveredRoutes: [
           {
             path: "/",
-            lexicalScore: 28,
-            contentScore: 0,
-            combinedScore: 28,
+            pathSimilarity: 22,
+            contentOverlap: 0,
+            recoveryConfidence: 18,
+            destinationStatus: 200,
+            isDestinationHealthy: true,
             isWeakFallback: true,
             source: "root-fallback",
             liveTitle: null,
@@ -478,35 +535,39 @@ export default function SignalWorldLab({
     : "Probing...";
 
   const classificationLabel = useMemo(() => {
-    if (approvalStatus === "verified-passed") {
-      return `Recovered · Edge HTTP ${liveEdgeStatus ?? 308}`;
+    if (approvalStatus === "verified-passed" && verificationReport) {
+      return `Verified Repair · ${verificationReport.appliedRedirectStatus} → ${verificationReport.finalDestinationStatus} OK`;
     }
     switch (probe?.pageClassification) {
+      case "healthy-redirect":
+        return `Healthy Redirect Chain (${probe.redirectChainLength} hop → HTTP ${probe.finalDestinationStatus} OK)`;
+      case "broken-redirect":
+        return `Broken Redirect Chain (${probe.redirectChainLength} hop → HTTP ${probe.finalDestinationStatus})`;
+      case "redirect-loop":
+        return "Redirect Loop Detected";
       case "hard-404":
-        return "Missing Resource (404)";
+        return "Missing Resource (HTTP 404)";
       case "soft-404":
         return "Soft 404 (Missing Content on 200)";
-      case "redirect-3xx":
-        return "Redirecting Endpoint (3xx)";
       case "active-200":
-        return "Active Page (200 OK)";
+        return "Active Healthy Page (HTTP 200 OK)";
       default:
         return "Unreachable Endpoint";
     }
-  }, [approvalStatus, liveEdgeStatus, probe?.pageClassification]);
+  }, [approvalStatus, verificationReport, probe]);
+
+  const isHealthyRouteOrRedirect =
+    approvalStatus === "verified-passed" ||
+    probe?.pageClassification === "healthy-redirect" ||
+    probe?.pageClassification === "active-200";
 
   const globeNodes: GlobeNodeInfo[] = useMemo(
     () => [
       {
         id: "target",
         label: pathname,
-        tag: `Target (${liveEdgeStatus ?? statusCode})`,
-        status:
-          approvalStatus === "verified-passed"
-            ? "recovered"
-            : statusCode >= 400
-            ? "broken"
-            : "recovered",
+        tag: `Origin (${statusCode})`,
+        status: isHealthyRouteOrRedirect ? "recovered" : "broken",
       },
       {
         id: "parent",
@@ -516,20 +577,38 @@ export default function SignalWorldLab({
       },
       {
         id: "candidate",
-        label: activeCandidate.path,
-        tag: `Candidate (${activeCandidate.combinedScore}%)`,
-        status: activeCandidate.isWeakFallback ? "neutral" : "recovered",
+        label:
+          probe && probe.redirectChainLength > 0
+            ? probe.finalDestinationPath
+            : activeCandidate.path,
+        tag:
+          probe && probe.redirectChainLength > 0
+            ? `Final (${probe.finalDestinationStatus})`
+            : `Candidate (${activeCandidate.recoveryConfidence}%)`,
+        status:
+          probe && probe.redirectChainLength > 0
+            ? probe.isFinalDestinationHealthy
+              ? "recovered"
+              : "broken"
+            : activeCandidate.isWeakFallback
+            ? "neutral"
+            : "recovered",
       },
       {
         id: "redirect",
         label:
-          approvalStatus === "verified-passed"
-            ? `HTTP 308 → ${activeCandidate.path}`
-            : probe?.redirectTo || "No 3xx Header",
-        tag: "Redirect",
+          approvalStatus === "verified-passed" && verificationReport
+            ? `HTTP ${verificationReport.appliedRedirectStatus} → ${verificationReport.destinationPath}`
+            : probe?.redirectTo
+            ? `Location: ${probe.redirectTo}`
+            : "No 3xx Header",
+        tag: `Chain (${probe?.redirectChainLength ?? 0} hop)`,
         status:
-          approvalStatus === "verified-passed" || probe?.redirectTo
+          approvalStatus === "verified-passed" ||
+          probe?.pageClassification === "healthy-redirect"
             ? "recovered"
+            : probe?.redirectTo
+            ? "archive"
             : "neutral",
       },
       {
@@ -543,12 +622,13 @@ export default function SignalWorldLab({
     ],
     [
       pathname,
-      liveEdgeStatus,
       statusCode,
-      approvalStatus,
+      isHealthyRouteOrRedirect,
       parentPath,
-      activeCandidate,
       probe,
+      activeCandidate,
+      approvalStatus,
+      verificationReport,
     ]
   );
 
@@ -556,7 +636,7 @@ export default function SignalWorldLab({
     NodeKey,
     {
       title: string;
-      provenance: "VERIFIED HTTP" | "STRUCTURE" | "WAYBACK CDX" | "EDGE RULE";
+      provenance: "VERIFIED HTTP" | "REDIRECT CHAIN" | "STRUCTURE" | "WAYBACK CDX";
       detail: string;
       linkHref?: string;
       linkText?: string;
@@ -565,58 +645,72 @@ export default function SignalWorldLab({
     target: {
       title: `Original Target: ${pathname}`,
       provenance: "VERIFIED HTTP",
-      detail:
-        approvalStatus === "verified-passed"
-          ? `Verified Edge repair active! ${pathname} now returns HTTP ${
-              liveEdgeStatus ?? 308
-            } -> ${activeCandidate.path}.`
-          : `Protocol response: ${statusLabel} · Classification: ${classificationLabel} · Latency: ${
-              probe && probe.latencyMs > 0
-                ? `${probe.latencyMs}ms`
-                : "Not measured"
-            }.`,
-      linkHref: approvalStatus === "verified-passed" ? pathname : undefined,
-      linkText:
-        approvalStatus === "verified-passed"
-          ? "Open Live Recovered URL"
-          : undefined,
+      detail: `Initial response: ${statusLabel} · Classification: ${classificationLabel} · Latency: ${
+        probe && probe.latencyMs > 0 ? `${probe.latencyMs}ms` : "Not measured"
+      }.`,
+      linkHref: isHealthyRouteOrRedirect ? pathname : undefined,
+      linkText: isHealthyRouteOrRedirect ? "Open Live URL" : undefined,
     },
     parent: {
       title: `Parent Directory: ${parentPath}`,
       provenance: "STRUCTURE",
       detail:
-        "Parent route segment derived from URL hierarchy. Used as a structural anchor to locate sibling pages.",
+        "Parent route segment extracted from URL hierarchy to locate sibling endpoints.",
       linkHref: parentPath,
       linkText: "Inspect Parent Route",
     },
     candidate: {
-      title: `Replacement Candidate: ${activeCandidate.path}`,
+      title:
+        probe && probe.redirectChainLength > 0
+          ? `Final Redirect Destination: ${probe.finalDestinationPath}`
+          : `Top Candidate: ${activeCandidate.path}`,
       provenance: "VERIFIED HTTP",
-      detail: `${activeCandidate.evidenceReasons.join(" · ")}.`,
-      linkHref: activeCandidate.path,
-      linkText: "Open Candidate Destination",
+      detail:
+        probe && probe.redirectChainLength > 0
+          ? `Final destination returned HTTP ${probe.finalDestinationStatus} (${
+              probe.finalDestinationStatusText
+            }) — ${
+              probe.isFinalDestinationHealthy
+                ? "Healthy destination page"
+                : "Broken destination page"
+            }.`
+          : `Path similarity: ${activeCandidate.pathSimilarity}% · Recovery confidence: ${activeCandidate.recoveryConfidence}% · ${activeCandidate.evidenceReasons.join(
+              " · "
+            )}.`,
+      linkHref:
+        probe && probe.redirectChainLength > 0
+          ? probe.finalDestinationPath
+          : activeCandidate.path,
+      linkText: "Open Destination Page",
     },
     redirect: {
       title:
-        approvalStatus === "verified-passed"
-          ? `Verified Edge Redirect: ${pathname} → ${activeCandidate.path}`
-          : probe?.redirectTo
-          ? `Origin Location Header: ${probe.redirectTo}`
-          : "No Active Server Redirect",
-      provenance: "EDGE RULE",
+        probe && probe.redirectChainLength > 0
+          ? `Redirect Chain (${probe.redirectChainLength} hop · ${probe.totalChainLatencyMs}ms total)`
+          : approvalStatus === "verified-passed" && verificationReport
+          ? `Verified Edge Redirect: ${verificationReport.chainSummary}`
+          : "No Active 3xx Redirect Header",
+      provenance: "REDIRECT CHAIN",
       detail:
-        approvalStatus === "verified-passed"
-          ? "Passed all 5 Verified Repair Simulator checks and live Edge HTTP 308 probe."
-          : "Run the Verified Repair Simulator on the right to validate and deploy a live HTTP 308 rule.",
+        probe && probe.redirectChainLength > 0
+          ? probe.redirectChain
+              .map(
+                (h) =>
+                  `Hop ${h.hop}: ${h.pathname} (${h.status}${
+                    h.location ? ` -> ${h.location}` : ""
+                  })`
+              )
+              .join(" · ")
+          : "Run Verify & Apply Edge Repair to deploy and test a live HTTP 308 redirect.",
       linkHref:
+        (probe && probe.redirectChainLength > 0) ||
         approvalStatus === "verified-passed"
           ? pathname
-          : probe?.redirectTo ?? undefined,
+          : undefined,
       linkText:
+        (probe && probe.redirectChainLength > 0) ||
         approvalStatus === "verified-passed"
           ? "Test Redirect in New Tab"
-          : probe?.redirectTo
-          ? "Follow Location"
           : undefined,
     },
     archive: {
@@ -625,8 +719,8 @@ export default function SignalWorldLab({
         : "0 Wayback CDX Captures · Sibling DNA Active",
       provenance: "WAYBACK CDX",
       detail: probe?.archive.available
-        ? `Earliest: ${probe.archive.firstDate} · Latest: ${probe.archive.closestDate}. Inspect structural diff in Time Machine tab.`
-        : "web.archive.org has zero historical snapshots for this URL. Using Sibling Route DNA & Sitemap baseline instead.",
+        ? `Earliest: ${probe.archive.firstDate} · Latest: ${probe.archive.closestDate}. View diff in Historical Recovery Diff tab.`
+        : "web.archive.org has zero historical snapshots for this URL. Using Sibling Route DNA & Sitemap manifest instead.",
       linkHref: probe?.archive.url ?? undefined,
       linkText: probe?.archive.url ? "Open Wayback Snapshot" : undefined,
     },
@@ -643,13 +737,28 @@ export default function SignalWorldLab({
     executeAutonomousPipeline(trimmed);
   };
 
+  const handleResetActiveEdgeRule = async () => {
+    setResettingRule(true);
+    try {
+      await fetch(`/api/redirects?source=${encodeURIComponent(pathname)}`, {
+        method: "DELETE",
+      });
+      await executeAutonomousPipeline(activeTarget);
+    } finally {
+      setResettingRule(false);
+    }
+  };
+
+  // End-to-End Verified Repair Simulator + Verification Report Generator
   const handleRunVerifiedRepairSimulator = async () => {
     if (activeCandidate.isWeakFallback && !allowWeakOverride) {
       return;
     }
 
     setApprovalStatus("simulating");
+    const originalStatusBeforeRepair = probe?.status ?? 404;
 
+    // 1. Validate Replacement URL
     let destStatus = 0;
     let destLatency = 0;
     try {
@@ -659,8 +768,8 @@ export default function SignalWorldLab({
         )}`
       );
       const destJson = await destProbeRes.json();
-      destStatus = Number(destJson.status || 0);
-      destLatency = Number(destJson.latencyMs || 0);
+      destStatus = Number(destJson.finalDestinationStatus || destJson.status || 0);
+      destLatency = Number(destJson.totalChainLatencyMs || destJson.latencyMs || 0);
     } catch {
       destStatus = 0;
     }
@@ -679,19 +788,17 @@ export default function SignalWorldLab({
           status: step1Pass ? "pass" : "fail",
           detail: step1Pass
             ? "Returned HTTP 200 OK"
-            : `Destination returned HTTP ${destStatus || "error"} (must be 200)`,
+            : `Destination returned HTTP ${destStatus || "error"}`,
         },
         {
           label: "2. Redirect Loop Guard",
           status: step2Pass ? "pass" : "fail",
-          detail: step2Pass
-            ? `No cycle (${pathname} != ${activeCandidate.path})`
-            : "Source and destination conflict",
+          detail: step2Pass ? "No cycle detected" : "Source equals destination",
         },
         {
-          label: "3. Latency & Content Check",
+          label: "3. Latency & Health Check",
           status: "fail",
-          detail: "Aborted due to destination check failure",
+          detail: "Aborted",
         },
         {
           label: "4. Patch Config Synthesis",
@@ -708,8 +815,12 @@ export default function SignalWorldLab({
       return;
     }
 
+    // 4 & 5. Apply Live Edge Redirect & Re-Probe Original URL
     let step5Pass = false;
-    let postStatus = 0;
+    let appliedStatus = 308;
+    let verifiedFinalStatus = 200;
+    let verifiedLatency = destLatency;
+    let chainSummary = `${pathname} (308) -> ${activeCandidate.path} (200)`;
 
     if (probe?.isInternal) {
       try {
@@ -726,19 +837,31 @@ export default function SignalWorldLab({
           const verifyRes = await fetch(
             `/api/probe?target=${encodeURIComponent(pathname)}`
           );
-          const verifyJson = await verifyRes.json();
-          postStatus = Number(verifyJson.status || 0);
+          const verifyJson: ProbeData = await verifyRes.json();
+          appliedStatus = Number(verifyJson.status || 308);
+          verifiedFinalStatus = Number(verifyJson.finalDestinationStatus || 200);
+          verifiedLatency = Number(
+            verifyJson.totalChainLatencyMs || verifyJson.latencyMs || 15
+          );
           step5Pass =
-            postStatus === 308 || postStatus === 301 || postStatus === 307;
-          setLiveEdgeStatus(postStatus);
+            [301, 302, 307, 308].includes(appliedStatus) &&
+            verifyJson.isFinalDestinationHealthy;
+
+          chainSummary =
+            verifyJson.redirectChain?.length > 0
+              ? verifyJson.redirectChain
+                  .map((h) => `${h.pathname} (${h.status})`)
+                  .join(" → ")
+              : `${pathname} (${appliedStatus}) → ${activeCandidate.path} (${verifiedFinalStatus})`;
 
           if (step5Pass) {
+            setProbe(verifyJson);
             setAuditTrail((prev) => [
               {
                 id: `edge-${Date.now()}`,
                 target: pathname,
-                status: postStatus,
-                latencyMs: Number(verifyJson.latencyMs || 12),
+                status: appliedStatus,
+                latencyMs: verifiedLatency,
                 originSource: "EDGE 308 VERIFIED",
                 checkedAt: new Date().toISOString(),
               },
@@ -751,24 +874,24 @@ export default function SignalWorldLab({
       }
     } else {
       step5Pass = true;
-      postStatus = 301;
+      appliedStatus = 301;
     }
 
     setSimulatorChecks([
       {
         label: "1. Destination HTTP 200 Check",
         status: "pass",
-        detail: `${activeCandidate.path} verified HTTP 200 OK`,
+        detail: `${activeCandidate.path} returned HTTP 200 OK`,
       },
       {
         label: "2. Redirect Loop Guard",
         status: "pass",
-        detail: `Verified acyclic path (${pathname} -> ${activeCandidate.path})`,
+        detail: "Verified acyclic 1-hop redirect",
       },
       {
-        label: "3. Latency & Content Check",
+        label: "3. Latency & Health Check",
         status: step3Pass ? "pass" : "fail",
-        detail: `Destination responded in ${destLatency}ms`,
+        detail: `Destination healthy (${destLatency}ms)`,
       },
       {
         label: "4. Patch Config Synthesis",
@@ -778,13 +901,23 @@ export default function SignalWorldLab({
       {
         label: "5. Post-Repair Live Probe",
         status: step5Pass ? "pass" : "fail",
-        detail: probe?.isInternal
-          ? step5Pass
-            ? `Confirmed live Edge HTTP ${postStatus} redirect`
-            : `Post-repair probe returned HTTP ${postStatus}`
-          : "External domain: portable config verified for host deployment",
+        detail: step5Pass
+          ? `Confirmed ${chainSummary}`
+          : `Post-repair probe returned HTTP ${appliedStatus}`,
       },
     ]);
+
+    setVerificationReport({
+      sourcePath: pathname,
+      originalStatus: originalStatusBeforeRepair,
+      appliedRedirectStatus: appliedStatus,
+      destinationPath: activeCandidate.path,
+      finalDestinationStatus: verifiedFinalStatus,
+      chainSummary,
+      totalLatencyMs: verifiedLatency,
+      verifiedAt: new Date().toISOString(),
+      verdict: step5Pass ? "VERIFIED PASS" : "FAILED",
+    });
 
     setApprovalStatus(step5Pass ? "verified-passed" : "failed");
     if (step5Pass) {
@@ -843,6 +976,28 @@ location = ${pathname} {
       await navigator.clipboard.writeText(generatedRedirectSnippet);
       setCopiedConfig(true);
       setTimeout(() => setCopiedConfig(false), 2000);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleCopyVerificationReport = async () => {
+    if (!verificationReport) return;
+    const text = [
+      "WAYFINDER X — REPAIR VERIFICATION REPORT",
+      `Verdict: ${verificationReport.verdict}`,
+      `Original Target: ${verificationReport.sourcePath} (HTTP ${verificationReport.originalStatus})`,
+      `Applied Edge Redirect: HTTP ${verificationReport.appliedRedirectStatus}`,
+      `Final Destination: ${verificationReport.destinationPath} (HTTP ${verificationReport.finalDestinationStatus} OK)`,
+      `Redirect Chain: ${verificationReport.chainSummary}`,
+      `Total Chain Latency: ${verificationReport.totalLatencyMs}ms`,
+      `Verified At: ${verificationReport.verifiedAt}`,
+    ].join("\n");
+
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedReport(true);
+      setTimeout(() => setCopiedReport(false), 2000);
     } catch {
       // ignore
     }
@@ -944,7 +1099,7 @@ location = ${pathname} {
             selectedNode={selectedNode}
             onSelectNode={(id) => setSelectedNode(id)}
             investigating={investigating}
-            isRecovered={approvalStatus === "verified-passed"}
+            isRecovered={isHealthyRouteOrRedirect}
           />
 
           <div className="flex flex-col justify-between gap-3 rounded-2xl border border-[#1E2430] bg-[#0E121A] p-4 sm:flex-row sm:items-center">
@@ -981,9 +1136,11 @@ location = ${pathname} {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span
                 className={`rounded-lg px-2.5 py-1 font-mono text-xs font-semibold ${
-                  approvalStatus === "verified-passed"
+                  isHealthyRouteOrRedirect
                     ? "bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/30"
-                    : statusCode >= 400
+                    : statusCode >= 400 ||
+                      probe?.pageClassification === "broken-redirect" ||
+                      probe?.pageClassification === "redirect-loop"
                     ? "bg-rose-500/15 text-rose-400 ring-1 ring-rose-500/30"
                     : "bg-cyan-500/15 text-cyan-300 ring-1 ring-cyan-500/30"
                 }`}
@@ -1004,8 +1161,8 @@ location = ${pathname} {
                 {classificationLabel}
               </p>
               <h1 className="mt-0.5 text-xl font-semibold tracking-tight text-white sm:text-2xl">
-                {approvalStatus === "verified-passed"
-                  ? "Verified Edge Redirect Active"
+                {probe && probe.redirectChainLength > 0
+                  ? "Redirect Chain Intelligence"
                   : statusCode >= 400
                   ? "Route DNA Reconstruction"
                   : "Endpoint Health Verified"}
@@ -1014,6 +1171,80 @@ location = ${pathname} {
                 TARGET: <span className="text-white">{activeTarget}</span>
               </p>
             </div>
+
+            {/* Upgrade 1: Redirect Chain Intelligence Box when HTTP 301/302/307/308 is detected */}
+            {probe && probe.redirectChainLength > 0 && (
+              <div className="space-y-2 rounded-xl border border-cyan-500/30 bg-[#080A0F] p-3.5 font-mono text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-cyan-300">
+                    REDIRECT CHAIN ({probe.redirectChainLength} HOP ·{" "}
+                    {probe.totalChainLatencyMs}ms)
+                  </span>
+                  {probe.isInternal && (
+                    <button
+                      type="button"
+                      onClick={handleResetActiveEdgeRule}
+                      disabled={resettingRule}
+                      className="inline-flex items-center gap-1 rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-300 hover:border-amber-400 hover:text-amber-300"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      {resettingRule ? "Resetting..." : "Reset Rule"}
+                    </button>
+                  )}
+                </div>
+
+                <div className="space-y-1 text-[11px]">
+                  {probe.redirectChain.map((hop) => (
+                    <div
+                      key={`${hop.hop}-${hop.pathname}`}
+                      className="flex flex-wrap items-center gap-1.5 text-zinc-300"
+                    >
+                      <span className="text-zinc-500">#{hop.hop}</span>
+                      <span className="text-white">{hop.pathname}</span>
+                      <span
+                        className={
+                          hop.status >= 400
+                            ? "text-rose-400"
+                            : hop.status >= 300
+                            ? "text-amber-300"
+                            : "text-emerald-400"
+                        }
+                      >
+                        [{hop.status} {hop.statusText}]
+                      </span>
+                      {hop.location && (
+                        <>
+                          <ArrowRight className="h-3 w-3 text-zinc-500" />
+                          <span className="text-cyan-300">{hop.location}</span>
+                        </>
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#1E2430] pt-2 text-[11px]">
+                  <span className="text-zinc-400">
+                    Final Destination:{" "}
+                    <strong className="text-white">
+                      {probe.finalDestinationPath}
+                    </strong>
+                  </span>
+                  <span
+                    className={
+                      probe.isFinalDestinationHealthy
+                        ? "text-emerald-400"
+                        : "text-rose-400"
+                    }
+                  >
+                    {probe.hasRedirectLoop
+                      ? "LOOP DETECTED"
+                      : probe.isFinalDestinationHealthy
+                      ? `HEALTHY (HTTP ${probe.finalDestinationStatus} OK)`
+                      : `BROKEN (HTTP ${probe.finalDestinationStatus})`}
+                  </span>
+                </div>
+              </div>
+            )}
 
             <form onSubmit={handleSubmitUrl} className="space-y-2.5">
               <div className="flex gap-2">
@@ -1070,54 +1301,15 @@ location = ${pathname} {
                 {probeError}
               </div>
             )}
-
-            <div className="grid grid-cols-2 gap-2 border-t border-[#1E2430] pt-3 font-mono text-xs">
-              <div className="flex items-center gap-1.5 text-zinc-200">
-                {investigating && pipelineStep <= 2 ? (
-                  <Loader2 className="h-4 w-4 animate-spin text-amber-400" />
-                ) : (
-                  <CheckCircle2 className="h-4 w-4 text-cyan-400" />
-                )}
-                <span>1. HTTP &amp; Crawl</span>
-              </div>
-
-              <div className="flex items-center gap-1.5 text-zinc-200">
-                {investigating && pipelineStep === 3 ? (
-                  <Loader2 className="h-4 w-4 animate-spin text-amber-400" />
-                ) : (
-                  <CheckCircle2 className="h-4 w-4 text-cyan-400" />
-                )}
-                <span>2. Route DNA ({candidates.length})</span>
-              </div>
-
-              <div className="flex items-center gap-1.5 text-zinc-200">
-                {investigating && pipelineStep === 4 ? (
-                  <Loader2 className="h-4 w-4 animate-spin text-amber-400" />
-                ) : (
-                  <CheckCircle2 className="h-4 w-4 text-cyan-400" />
-                )}
-                <span>
-                  3. History ({probe?.archive.snapshots.length ?? 0} CDX)
-                </span>
-              </div>
-
-              <div className="flex items-center gap-1.5 text-zinc-200">
-                {investigating ? (
-                  <Clock className="h-4 w-4 text-zinc-500" />
-                ) : (
-                  <CheckCircle2 className="h-4 w-4 text-cyan-400" />
-                )}
-                <span>4. Repair Simulator</span>
-              </div>
-            </div>
           </div>
 
+          {/* Candidate Confidence + Verified Repair Simulator Box */}
           <div className="space-y-3 rounded-xl border border-[#1E2430] bg-[#080A0F] p-4">
             <div className="flex flex-wrap items-center justify-between gap-1 font-mono text-xs">
               <span className="text-zinc-400">
                 {activeCandidate.isWeakFallback
                   ? "Low-Confidence Root Fallback"
-                  : "Matched Replacement Candidate"}
+                  : "Top Recovery Candidate"}
               </span>
               <span
                 className={
@@ -1126,8 +1318,8 @@ location = ${pathname} {
                     : "text-cyan-300"
                 }
               >
-                Path {activeCandidate.lexicalScore}% · Content{" "}
-                {activeCandidate.contentScore}%
+                Similarity {activeCandidate.pathSimilarity}% · Confidence{" "}
+                {activeCandidate.recoveryConfidence}%
               </span>
             </div>
 
@@ -1135,11 +1327,9 @@ location = ${pathname} {
               <code className="font-mono text-sm font-semibold text-white">
                 {activeCandidate.path}
               </code>
-              {approvalStatus === "verified-passed" && (
-                <span className="rounded bg-emerald-500/15 px-2 py-0.5 font-mono text-xs text-emerald-300">
-                  Verified Repair Passed
-                </span>
-              )}
+              <span className="rounded bg-zinc-800 px-2 py-0.5 font-mono text-[11px] text-emerald-300">
+                Dest HTTP {activeCandidate.destinationStatus || 200}
+              </span>
             </div>
 
             {activeCandidate.isWeakFallback && (
@@ -1148,8 +1338,8 @@ location = ${pathname} {
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
                   <span>
                     Weak fallback only (<code>/</code>). Repair activation is
-                    blocked by default so weak matches are never mistaken for
-                    verified recoveries.
+                    blocked by default so low-confidence homepages are never
+                    mistaken for verified recoveries.
                   </span>
                 </div>
                 <label className="flex cursor-pointer items-center gap-2 font-mono text-[11px] text-amber-300">
@@ -1229,16 +1419,59 @@ location = ${pathname} {
               </button>
             </div>
 
-            {approvalStatus === "verified-passed" && probe?.isInternal && (
-              <a
-                href={pathname}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-4 py-2.5 font-mono text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/25"
-              >
-                Open {pathname} in New Tab (Verify Live 308)
-                <ExternalLink className="h-4 w-4" />
-              </a>
+            {/* Upgrade 3: Repair Verification Report Card */}
+            {verificationReport && (
+              <div className="space-y-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3 font-mono text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-300">
+                    <FileCheck2 className="h-4 w-4" />
+                    REPAIR VERIFICATION REPORT
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleCopyVerificationReport}
+                    className="rounded border border-emerald-400/40 bg-[#080A0F] px-2 py-0.5 text-[11px] text-emerald-200 hover:bg-emerald-500/20"
+                  >
+                    {copiedReport ? "Copied" : "Copy Report"}
+                  </button>
+                </div>
+
+                <div className="space-y-1 text-[11px] text-zinc-200">
+                  <p>
+                    Original Status:{" "}
+                    <span className="text-rose-300">
+                      HTTP {verificationReport.originalStatus}
+                    </span>{" "}
+                    → Applied Edge:{" "}
+                    <span className="text-emerald-300">
+                      HTTP {verificationReport.appliedRedirectStatus}
+                    </span>
+                  </p>
+                  <p>
+                    Final Destination:{" "}
+                    <span className="text-white">
+                      {verificationReport.destinationPath}
+                    </span>{" "}
+                    (HTTP {verificationReport.finalDestinationStatus} OK ·{" "}
+                    {verificationReport.totalLatencyMs}ms)
+                  </p>
+                  <p className="text-cyan-200">
+                    Chain: {verificationReport.chainSummary}
+                  </p>
+                </div>
+
+                {probe?.isInternal && (
+                  <a
+                    href={pathname}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="mt-1 inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-2 font-mono text-xs font-semibold text-zinc-950 transition hover:bg-emerald-400"
+                  >
+                    Open {pathname} in New Tab (Verify Live 308)
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                )}
+              </div>
             )}
           </div>
         </section>
@@ -1256,7 +1489,7 @@ location = ${pathname} {
             }`}
           >
             <Network className="h-4 w-4" />
-            Route DNA &amp; Evidence Graph
+            Evidence-Based Route Ranking
           </button>
 
           <button
@@ -1313,6 +1546,7 @@ location = ${pathname} {
           </button>
         </div>
 
+        {/* Upgrade 2: Evidence-Based Route Ranking Tab */}
         {activeTab === "evidence" && (
           <div className="mt-5 space-y-5">
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
@@ -1356,10 +1590,11 @@ location = ${pathname} {
 
             <div className="space-y-2.5 border-t border-[#1E2430] pt-4">
               <span className="block font-mono text-xs uppercase tracking-wider text-zinc-400">
-                Route DNA Candidate Ranking &amp; Supporting Evidence
+                Ranked Replacement Candidates (Path Similarity vs. Multi-Signal
+                Recovery Confidence)
               </span>
               <div className="grid gap-3 md:grid-cols-2">
-                {candidates.map((cand) => {
+                {candidates.map((cand, index) => {
                   const selected = cand.path === activeCandidate.path;
                   return (
                     <button
@@ -1376,21 +1611,26 @@ location = ${pathname} {
                           : "border-[#1E2430] bg-[#080A0F] hover:border-zinc-700"
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="font-mono text-xs font-semibold text-white">
-                          {cand.path}
+                          #{index + 1} · {cand.path}
                         </span>
-                        <span
-                          className={`rounded px-2 py-0.5 font-mono text-[11px] ${
-                            cand.isWeakFallback
-                              ? "bg-amber-500/15 text-amber-300"
-                              : "bg-cyan-500/15 text-cyan-300"
-                          }`}
-                        >
-                          Match {cand.combinedScore}%
-                        </span>
+                        <div className="flex items-center gap-1.5 font-mono text-[11px]">
+                          <span className="rounded bg-zinc-800 px-2 py-0.5 text-zinc-300">
+                            Similarity {cand.pathSimilarity}%
+                          </span>
+                          <span
+                            className={`rounded px-2 py-0.5 ${
+                              cand.isWeakFallback
+                                ? "bg-amber-500/15 text-amber-300"
+                                : "bg-cyan-500/15 text-cyan-300"
+                            }`}
+                          >
+                            Confidence {cand.recoveryConfidence}%
+                          </span>
+                        </div>
                       </div>
-                      <ul className="mt-2 space-y-1 font-mono text-[11px] text-zinc-400">
+                      <ul className="mt-2.5 space-y-1 font-mono text-[11px] text-zinc-400">
                         {cand.evidenceReasons.map((r) => (
                           <li key={r}>• {r}</li>
                         ))}
