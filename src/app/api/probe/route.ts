@@ -4,8 +4,11 @@ import net from "node:net";
 
 export interface DiscoveredCandidate {
   path: string;
-  similarityIndex: number;
+  lexicalScore: number;
+  contentScore: number;
+  combinedScore: number;
   source: "sitemap" | "html-link" | "root-fallback";
+  liveTitle: string | null;
 }
 
 export interface SiteLinkAudit {
@@ -19,6 +22,19 @@ export interface ArchiveSnapshot {
   timestamp: string;
   date: string;
   url: string;
+  rawUrl: string;
+}
+
+export interface TimeMachineDiff {
+  hasComparison: boolean;
+  snapshotDate: string | null;
+  archivedTitle: string | null;
+  archivedHeading: string | null;
+  liveTitle: string | null;
+  liveHeading: string | null;
+  liveStatus: number | null;
+  retainedLinks: string[];
+  missingLinks: string[];
 }
 
 export interface ProbePayload {
@@ -34,6 +50,7 @@ export interface ProbePayload {
   checkedAt: string;
   discoveredRoutes: DiscoveredCandidate[];
   siteAudit: SiteLinkAudit[];
+  timeMachine: TimeMachineDiff;
   archive: {
     available: boolean;
     url: string | null;
@@ -50,21 +67,19 @@ function isRestrictedIp(ip: string): boolean {
     const parts = normalized.split(".").map(Number);
     if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return true;
     const [a, b] = parts;
-    if (a === 0) return true; // 0.0.0.0/8
-    if (a === 10) return true; // 10.0.0.0/8 private
-    if (a === 127) return true; // 127.0.0.0/8 loopback
-    if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local & cloud metadata
-    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 private
-    if (a === 192 && b === 168) return true; // 192.168.0.0/16 private
-    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
-    if (a >= 224) return true; // Multicast & reserved
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
     return false;
   }
 
   if (net.isIPv6(normalized)) {
     if (normalized === "::1" || normalized === "::") return true;
-    if (normalized.startsWith("fe80:")) return true; // Link-local
-    if (normalized.startsWith("fc") || normalized.startsWith("fd")) return true; // Unique local
+    if (normalized.startsWith("fe80:")) return true;
+    if (normalized.startsWith("fc") || normalized.startsWith("fd")) return true;
     return false;
   }
 
@@ -99,6 +114,62 @@ function formatCdxDate(ts?: string | null): string | null {
   return `${ts.slice(0, 4)}-${ts.slice(4, 6)}-${ts.slice(6, 8)}`;
 }
 
+function decodeHtmlEntities(text: string): string {
+  return text
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractHtmlSignals(html: string): {
+  title: string | null;
+  heading: string | null;
+  links: string[];
+} {
+  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const title = titleMatch?.[1]
+    ? decodeHtmlEntities(titleMatch[1].replace(/<[^>]+>/g, "")).slice(0, 140)
+    : null;
+
+  const h1Match = html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i);
+  const heading = h1Match?.[1]
+    ? decodeHtmlEntities(h1Match[1].replace(/<[^>]+>/g, "")).slice(0, 140)
+    : null;
+
+  const linkSet = new Set<string>();
+  const hrefMatches = html.match(/href=["'](\/[^"'#?]+)["']/gi) || [];
+  for (const attr of hrefMatches.slice(0, 60)) {
+    const m = attr.match(/href=["'](\/[^"'#?]+)["']/i);
+    const path = m?.[1];
+    if (
+      path &&
+      !path.startsWith("/_next") &&
+      !path.startsWith("/api") &&
+      !path.match(/\.(css|js|png|jpg|jpeg|svg|ico|webp)$/i)
+    ) {
+      linkSet.add(path);
+    }
+  }
+
+  return {
+    title,
+    heading,
+    links: Array.from(linkSet).slice(0, 25),
+  };
+}
+
+function tokenize(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .split(" ")
+    .filter((w) => w.length > 2);
+}
+
 function levenshteinDistance(a: string, b: string): number {
   const m = a.length;
   const n = b.length;
@@ -121,11 +192,11 @@ function levenshteinDistance(a: string, b: string): number {
   return dp[m][n];
 }
 
-function computeLexicalIndex(missingPath: string, candidatePath: string): number {
+function computeLexicalScore(missingPath: string, candidatePath: string): number {
   const cleanMissing = missingPath.toLowerCase().replace(/^\/+|\/+$/g, "");
   const cleanCand = candidatePath.toLowerCase().replace(/^\/+|\/+$/g, "");
-  if (!cleanCand) return 50;
-  if (cleanMissing === cleanCand) return 98;
+  if (!cleanCand) return 45;
+  if (cleanMissing === cleanCand) return 96;
 
   const maxLen = Math.max(cleanMissing.length, cleanCand.length, 1);
   const dist = levenshteinDistance(cleanMissing, cleanCand);
@@ -137,126 +208,43 @@ function computeLexicalIndex(missingPath: string, candidatePath: string): number
   const tokenRatio =
     missingTokens.length > 0 ? shared / missingTokens.length : 0;
 
-  const weighted = Math.round((editRatio * 0.65 + tokenRatio * 0.35) * 100);
-  return Math.min(95, Math.max(35, weighted));
+  return Math.min(
+    95,
+    Math.max(30, Math.round((editRatio * 0.65 + tokenRatio * 0.35) * 100))
+  );
 }
 
-async function discoverAndAuditOrigin(
-  origin: string,
-  missingPath: string
-): Promise<{
-  candidates: DiscoveredCandidate[];
-  siteAudit: SiteLinkAudit[];
-}> {
-  const found = new Map<string, "sitemap" | "html-link">();
+function computeContentOverlap(
+  archivedText: string,
+  candidatePath: string,
+  candidateTitle: string | null
+): number {
+  const sourceTokens = new Set(tokenize(archivedText));
+  if (sourceTokens.size === 0) return 0;
 
+  const targetTokens = tokenize(`${candidatePath} ${candidateTitle || ""}`);
+  if (targetTokens.length === 0) return 0;
+
+  const matches = targetTokens.filter((t) => sourceTokens.has(t)).length;
+  return Math.min(95, Math.round((matches / targetTokens.length) * 100));
+}
+
+async function fetchBoundedHtml(url: string, timeoutMs = 3200): Promise<string | null> {
   try {
-    const smRes = await fetch(`${origin}/sitemap.xml`, {
+    const res = await fetch(url, {
       cache: "no-store",
-      signal: AbortSignal.timeout(2500),
+      signal: AbortSignal.timeout(timeoutMs),
     });
-    if (smRes.ok) {
-      const xml = await smRes.text();
-      const locMatches = xml.match(/<loc>(.*?)<\/loc>/gi) || [];
-      for (const tag of locMatches.slice(0, 25)) {
-        const rawLoc = tag.replace(/<\/?loc>/gi, "").trim();
-        try {
-          const u = new URL(rawLoc);
-          if (u.pathname && u.pathname !== missingPath) {
-            found.set(u.pathname, "sitemap");
-          }
-        } catch {
-          // ignore malformed loc
-        }
-      }
+    if (!res.ok) return null;
+    const ct = res.headers.get("content-type") || "";
+    if (!ct.includes("text/html") && !ct.includes("application/xhtml")) {
+      return null;
     }
+    const text = await res.text();
+    return text.slice(0, 160_000);
   } catch {
-    // sitemap unavailable
+    return null;
   }
-
-  try {
-    const homeRes = await fetch(origin, {
-      cache: "no-store",
-      signal: AbortSignal.timeout(2500),
-    });
-    if (homeRes.ok) {
-      const html = await homeRes.text();
-      const hrefMatches = html.match(/href=["'](\/[^"'#?]+)["']/gi) || [];
-      for (const attr of hrefMatches.slice(0, 35)) {
-        const match = attr.match(/href=["'](\/[^"'#?]+)["']/i);
-        const path = match?.[1];
-        if (
-          path &&
-          !path.startsWith("/_next") &&
-          !path.startsWith("/api") &&
-          path !== missingPath &&
-          !found.has(path)
-        ) {
-          found.set(path, "html-link");
-        }
-      }
-    }
-  } catch {
-    // homepage HTML skipped
-  }
-
-  const candidates: DiscoveredCandidate[] = [];
-  found.forEach((source, path) => {
-    candidates.push({
-      path,
-      similarityIndex: computeLexicalIndex(missingPath, path),
-      source,
-    });
-  });
-
-  if (!found.has("/")) {
-    candidates.push({
-      path: "/",
-      similarityIndex: computeLexicalIndex(missingPath, "/"),
-      source: "root-fallback",
-    });
-  }
-
-  candidates.sort((a, b) => b.similarityIndex - a.similarityIndex);
-
-  // Bounded concurrent health scan on up to 5 discovered internal routes
-  const pathsToAudit = Array.from(
-    new Set([missingPath, ...candidates.slice(0, 4).map((c) => c.path)])
-  ).slice(0, 5);
-
-  const siteAudit: SiteLinkAudit[] = await Promise.all(
-    pathsToAudit.map(async (p) => {
-      const t0 = Date.now();
-      try {
-        const res = await fetch(`${origin}${p}`, {
-          method: "GET",
-          redirect: "manual",
-          cache: "no-store",
-          signal: AbortSignal.timeout(3000),
-        });
-        const latencyMs = Date.now() - t0;
-        const severity: SiteLinkAudit["severity"] =
-          res.status >= 400
-            ? "broken"
-            : res.status >= 300
-            ? "redirect"
-            : "healthy";
-        return { path: p, status: res.status, latencyMs, severity };
-      } catch {
-        return {
-          path: p,
-          status: 504,
-          latencyMs: Date.now() - t0,
-          severity: "broken",
-        };
-      }
-    })
-  );
-
-  return {
-    candidates: candidates.slice(0, 6),
-    siteAudit,
-  };
 }
 
 export async function GET(request: NextRequest) {
@@ -278,7 +266,7 @@ export async function GET(request: NextRequest) {
       const parsed = new URL(raw);
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
         return NextResponse.json(
-          { error: "Only HTTP/HTTPS protocols are permitted" },
+          { error: "Only HTTP/HTTPS protocols are supported" },
           { status: 400 }
         );
       }
@@ -331,7 +319,18 @@ export async function GET(request: NextRequest) {
 
     status = res.status;
     statusText = res.statusText || (status === 404 ? "Not Found" : "OK");
-    redirectTo = res.headers.get("location");
+    const rawLocation = res.headers.get("location");
+    if (rawLocation) {
+      try {
+        const resolvedLoc = new URL(rawLocation, targetOrigin);
+        const safeRedirect =
+          resolvedLoc.origin === request.nextUrl.origin ||
+          (await assertSafePublicHost(resolvedLoc.hostname));
+        redirectTo = safeRedirect ? rawLocation : "[Blocked Restricted Redirect]";
+      } catch {
+        redirectTo = rawLocation;
+      }
+    }
     serverHeader = res.headers.get("server");
     contentType = res.headers.get("content-type");
   } catch {
@@ -341,23 +340,55 @@ export async function GET(request: NextRequest) {
 
   const latencyMs = Date.now() - start;
 
-  const [{ candidates, siteAudit }, archive] = await Promise.all([
-    discoverAndAuditOrigin(targetOrigin, targetPathname),
-    (async () => {
-      let available = false;
-      let url: string | null = null;
-      let closestDate: string | null = null;
-      let firstDate: string | null = null;
-      const snapshots: ArchiveSnapshot[] = [];
+  // 1. Discover site routes & query Wayback CDX concurrently
+  const foundRoutes = new Map<string, "sitemap" | "html-link">();
+  const snapshots: ArchiveSnapshot[] = [];
 
+  await Promise.all([
+    (async () => {
+      try {
+        const smRes = await fetch(`${targetOrigin}/sitemap.xml`, {
+          cache: "no-store",
+          signal: AbortSignal.timeout(2500),
+        });
+        if (smRes.ok) {
+          const xml = await smRes.text();
+          const locMatches = xml.match(/<loc>(.*?)<\/loc>/gi) || [];
+          for (const tag of locMatches.slice(0, 35)) {
+            const rawLoc = tag.replace(/<\/?loc>/gi, "").trim();
+            try {
+              const u = new URL(rawLoc);
+              if (u.pathname && u.pathname !== targetPathname) {
+                foundRoutes.set(u.pathname, "sitemap");
+              }
+            } catch {
+              // ignore malformed loc
+            }
+          }
+        }
+      } catch {
+        // sitemap unavailable
+      }
+    })(),
+    (async () => {
+      const homeHtml = await fetchBoundedHtml(targetOrigin, 2500);
+      if (homeHtml) {
+        const signals = extractHtmlSignals(homeHtml);
+        for (const p of signals.links) {
+          if (p !== targetPathname && !foundRoutes.has(p)) {
+            foundRoutes.set(p, "html-link");
+          }
+        }
+      }
+    })(),
+    (async () => {
       try {
         const cdxRes = await fetch(
           `https://web.archive.org/cdx/search/cdx?url=${encodeURIComponent(
             targetUrl
           )}&output=json&limit=5&collapse=timestamp:6&fl=timestamp,original`,
-          { cache: "no-store", signal: AbortSignal.timeout(4000) }
+          { cache: "no-store", signal: AbortSignal.timeout(3800) }
         );
-
         if (cdxRes.ok) {
           const rows = await cdxRes.json();
           if (Array.isArray(rows) && rows.length > 1) {
@@ -370,26 +401,183 @@ export async function GET(request: NextRequest) {
                   timestamp: ts,
                   date: formatted,
                   url: `https://web.archive.org/web/${ts}/${orig}`,
+                  rawUrl: `https://web.archive.org/web/${ts}id_/${orig}`,
                 });
               }
             }
           }
         }
-
-        if (snapshots.length > 0) {
-          available = true;
-          firstDate = snapshots[0].date;
-          const latest = snapshots[snapshots.length - 1];
-          closestDate = latest.date;
-          url = latest.url;
-        }
       } catch {
-        // Archive unavailable
+        // Wayback CDX unavailable
       }
-
-      return { available, url, closestDate, firstDate, snapshots };
     })(),
   ]);
+
+  // 2. Fetch raw archived HTML from latest Wayback snapshot for content reconstruction
+  const latestSnapshot =
+    snapshots.length > 0 ? snapshots[snapshots.length - 1] : null;
+  const archivedHtml = latestSnapshot
+    ? await fetchBoundedHtml(latestSnapshot.rawUrl, 3200)
+    : null;
+  const archivedSignals = archivedHtml
+    ? extractHtmlSignals(archivedHtml)
+    : { title: null, heading: null, links: [] };
+
+  const archivedContextString = `${targetPathname} ${
+    archivedSignals.title || ""
+  } ${archivedSignals.heading || ""}`;
+
+  // 3. Build initial lexical ranking and inspect top live candidates' HTML
+  const rawCandidateList: Array<{
+    path: string;
+    source: "sitemap" | "html-link" | "root-fallback";
+    lexicalScore: number;
+  }> = [];
+
+  foundRoutes.forEach((source, path) => {
+    rawCandidateList.push({
+      path,
+      source,
+      lexicalScore: computeLexicalScore(targetPathname, path),
+    });
+  });
+
+  if (!foundRoutes.has("/")) {
+    rawCandidateList.push({
+      path: "/",
+      source: "root-fallback",
+      lexicalScore: computeLexicalScore(targetPathname, "/"),
+    });
+  }
+
+  rawCandidateList.sort((a, b) => b.lexicalScore - a.lexicalScore);
+  const topSubset = rawCandidateList.slice(0, 6);
+
+  const discoveredRoutes: DiscoveredCandidate[] = await Promise.all(
+    topSubset.map(async (item, idx) => {
+      let liveTitle: string | null = null;
+      if (idx < 3) {
+        const html = await fetchBoundedHtml(`${targetOrigin}${item.path}`, 2200);
+        if (html) {
+          liveTitle = extractHtmlSignals(html).title;
+        }
+      }
+      const contentScore = computeContentOverlap(
+        archivedContextString,
+        item.path,
+        liveTitle
+      );
+      const combinedScore =
+        contentScore > 0
+          ? Math.min(
+              96,
+              Math.round(item.lexicalScore * 0.55 + contentScore * 0.45)
+            )
+          : item.lexicalScore;
+
+      return {
+        path: item.path,
+        lexicalScore: item.lexicalScore,
+        contentScore,
+        combinedScore,
+        source: item.source,
+        liveTitle,
+      };
+    })
+  );
+
+  discoveredRoutes.sort((a, b) => b.combinedScore - a.combinedScore);
+  const topReplacement = discoveredRoutes[0];
+
+  // 4. Build Visual & Structural Time Machine Diff against top live replacement
+  let timeMachine: TimeMachineDiff = {
+    hasComparison: false,
+    snapshotDate: latestSnapshot?.date ?? null,
+    archivedTitle: archivedSignals.title,
+    archivedHeading: archivedSignals.heading,
+    liveTitle: topReplacement?.liveTitle ?? null,
+    liveHeading: null,
+    liveStatus: null,
+    retainedLinks: [],
+    missingLinks: [],
+  };
+
+  if (topReplacement) {
+    try {
+      const repRes = await fetch(`${targetOrigin}${topReplacement.path}`, {
+        cache: "no-store",
+        signal: AbortSignal.timeout(2500),
+      });
+      const repStatus = repRes.status;
+      const repHtml = repRes.ok ? (await repRes.text()).slice(0, 140_000) : "";
+      const repSignals = repHtml
+        ? extractHtmlSignals(repHtml)
+        : { title: null, heading: null, links: [] };
+
+      const liveLinkSet = new Set(repSignals.links);
+      const retainedLinks = archivedSignals.links.filter((l) =>
+        liveLinkSet.has(l)
+      );
+      const missingLinks = archivedSignals.links.filter(
+        (l) => !liveLinkSet.has(l)
+      );
+
+      timeMachine = {
+        hasComparison: Boolean(
+          latestSnapshot || repSignals.title || repSignals.heading
+        ),
+        snapshotDate: latestSnapshot?.date ?? null,
+        archivedTitle: archivedSignals.title,
+        archivedHeading: archivedSignals.heading,
+        liveTitle: repSignals.title ?? topReplacement.liveTitle,
+        liveHeading: repSignals.heading,
+        liveStatus: repStatus,
+        retainedLinks: retainedLinks.slice(0, 8),
+        missingLinks: missingLinks.slice(0, 8),
+      };
+    } catch {
+      // Leave default diff
+    }
+  }
+
+  // 5. Expanded 12-route Site Link Audit (batched in chunks of 4)
+  const auditTargets = Array.from(
+    new Set([targetPathname, ...rawCandidateList.map((c) => c.path)])
+  ).slice(0, 12);
+
+  const siteAudit: SiteLinkAudit[] = [];
+  for (let i = 0; i < auditTargets.length; i += 4) {
+    const batch = auditTargets.slice(i, i + 4);
+    const results = await Promise.all(
+      batch.map(async (p) => {
+        const t0 = Date.now();
+        try {
+          const res = await fetch(`${targetOrigin}${p}`, {
+            method: "GET",
+            redirect: "manual",
+            cache: "no-store",
+            signal: AbortSignal.timeout(2800),
+          });
+          const ms = Date.now() - t0;
+          const severity: SiteLinkAudit["severity"] =
+            res.status >= 400
+              ? "broken"
+              : res.status >= 300
+              ? "redirect"
+              : "healthy";
+          return { path: p, status: res.status, latencyMs: ms, severity };
+        } catch {
+          return {
+            path: p,
+            status: 504,
+            latencyMs: Date.now() - t0,
+            severity: "broken" as const,
+          };
+        }
+      })
+    );
+    siteAudit.push(...results);
+  }
 
   const payload: ProbePayload = {
     target: targetUrl,
@@ -402,9 +590,16 @@ export async function GET(request: NextRequest) {
     serverHeader,
     contentType,
     checkedAt: new Date().toISOString(),
-    discoveredRoutes: candidates,
+    discoveredRoutes,
     siteAudit,
-    archive,
+    timeMachine,
+    archive: {
+      available: snapshots.length > 0,
+      url: latestSnapshot?.url ?? null,
+      closestDate: latestSnapshot?.date ?? null,
+      firstDate: snapshots[0]?.date ?? null,
+      snapshots,
+    },
   };
 
   return NextResponse.json(payload);
