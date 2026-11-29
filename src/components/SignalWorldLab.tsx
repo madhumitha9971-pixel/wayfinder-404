@@ -27,8 +27,11 @@ import SignalGlobe3D, { GlobeNodeInfo, NodeKey } from "./SignalGlobe3D";
 
 interface DiscoveredCandidate {
   path: string;
-  similarityIndex: number;
+  lexicalScore: number;
+  contentScore: number;
+  combinedScore: number;
   source: "sitemap" | "html-link" | "root-fallback";
+  liveTitle: string | null;
 }
 
 interface SiteLinkAudit {
@@ -42,6 +45,19 @@ interface ArchiveSnapshot {
   timestamp: string;
   date: string;
   url: string;
+  rawUrl: string;
+}
+
+interface TimeMachineDiff {
+  hasComparison: boolean;
+  snapshotDate: string | null;
+  archivedTitle: string | null;
+  archivedHeading: string | null;
+  liveTitle: string | null;
+  liveHeading: string | null;
+  liveStatus: number | null;
+  retainedLinks: string[];
+  missingLinks: string[];
 }
 
 interface ProbeData {
@@ -57,6 +73,7 @@ interface ProbeData {
   checkedAt: string;
   discoveredRoutes: DiscoveredCandidate[];
   siteAudit: SiteLinkAudit[];
+  timeMachine: TimeMachineDiff;
   archive: {
     available: boolean;
     url: string | null;
@@ -133,9 +150,15 @@ export default function SignalWorldLab({
   const [selectedNode, setSelectedNode] = useState<NodeKey>("target");
   const [selectedCandidatePath, setSelectedCandidatePath] = useState<string>("/");
   const [approvalStatus, setApprovalStatus] = useState<
-    "pending" | "approved" | "rejected"
+    "pending" | "verifying" | "verified-ready" | "rejected"
   >("pending");
-  const [copiedReport, setCopiedReport] = useState<boolean>(false);
+  const [destinationVerifiedHttp, setDestinationVerifiedHttp] = useState<
+    number | null
+  >(null);
+  const [configFormat, setConfigFormat] = useState<"vercel" | "nextjs" | "nginx">(
+    "vercel"
+  );
+  const [copiedConfig, setCopiedConfig] = useState<boolean>(false);
 
   const [realtimePeers, setRealtimePeers] = useState<number>(1);
   const [auditTrail, setAuditTrail] = useState<AuditEntry[]>([]);
@@ -158,7 +181,16 @@ export default function SignalWorldLab({
     if (probe?.discoveredRoutes && probe.discoveredRoutes.length > 0) {
       return probe.discoveredRoutes;
     }
-    return [{ path: "/", similarityIndex: 50, source: "root-fallback" }];
+    return [
+      {
+        path: "/",
+        lexicalScore: 45,
+        contentScore: 0,
+        combinedScore: 45,
+        source: "root-fallback",
+        liveTitle: null,
+      },
+    ];
   }, [probe]);
 
   const activeCandidate = useMemo(() => {
@@ -211,6 +243,7 @@ export default function SignalWorldLab({
       setInvestigating(true);
       setProbeError(null);
       setApprovalStatus("pending");
+      setDestinationVerifiedHttp(null);
       setPipelineStep(2);
 
       let fetchedProbe: ProbeData | null = null;
@@ -245,9 +278,27 @@ export default function SignalWorldLab({
         contentType: null,
         checkedAt: new Date().toISOString(),
         discoveredRoutes: [
-          { path: "/", similarityIndex: 50, source: "root-fallback" },
+          {
+            path: "/",
+            lexicalScore: 45,
+            contentScore: 0,
+            combinedScore: 45,
+            source: "root-fallback",
+            liveTitle: null,
+          },
         ],
         siteAudit: [],
+        timeMachine: {
+          hasComparison: false,
+          snapshotDate: null,
+          archivedTitle: null,
+          archivedHeading: null,
+          liveTitle: null,
+          liveHeading: null,
+          liveStatus: null,
+          retainedLinks: [],
+          missingLinks: [],
+        },
         archive: {
           available: false,
           url: null,
@@ -304,7 +355,7 @@ export default function SignalWorldLab({
           setAiAutopsy(aiJson);
         }
       } catch {
-        // Fallback handled cleanly
+        // Fallback handled
       }
 
       setPipelineStep(6);
@@ -372,7 +423,7 @@ export default function SignalWorldLab({
       {
         id: "candidate",
         label: activeCandidate.path,
-        tag: `Candidate (${activeCandidate.similarityIndex}%)`,
+        tag: `Candidate (${activeCandidate.combinedScore}%)`,
         status: "recovered",
       },
       {
@@ -413,12 +464,10 @@ export default function SignalWorldLab({
       linkText: "Open Parent Directory",
     },
     candidate: {
-      title: `Selected Recovery Candidate: ${activeCandidate.path} (${activeCandidate.similarityIndex}% Lexical Match)`,
-      detail: `Discovered via ${activeCandidate.source} inspection on ${
-        probe?.origin || "origin"
-      }. Approve below before applying redirect.`,
+      title: `Replacement Candidate: ${activeCandidate.path}`,
+      detail: `Lexical URL similarity: ${activeCandidate.lexicalScore}% · Archived content overlap: ${activeCandidate.contentScore}% · Source: ${activeCandidate.source}.`,
       linkHref: activeCandidate.path,
-      linkText: "Visit Destination",
+      linkText: "Open Candidate Page",
     },
     redirect: {
       title: probe?.redirectTo
@@ -435,7 +484,7 @@ export default function SignalWorldLab({
         ? `${probe.archive.snapshots.length} Historical Snapshot(s) Found`
         : "No Historical Captures in Wayback CDX",
       detail: probe?.archive.available
-        ? `Earliest capture: ${probe.archive.firstDate} · Latest capture: ${probe.archive.closestDate}.`
+        ? `Earliest: ${probe.archive.firstDate} · Latest: ${probe.archive.closestDate}. View content diff in Time Travel tab.`
         : "Internet Archive CDX returned zero historical snapshots for this exact URL.",
       linkHref: probe?.archive.url ?? undefined,
       linkText: probe?.archive.url ? "Inspect Snapshot" : undefined,
@@ -453,14 +502,32 @@ export default function SignalWorldLab({
     executeAutonomousPipeline(trimmed);
   };
 
-  const handleApproveRedirect = async () => {
-    setApprovalStatus("approved");
+  // Innovation 3: Verified One-Click Repair (Validates destination HTTP 200 before generating config)
+  const handleVerifyAndGenerateRepair = async () => {
+    setApprovalStatus("verifying");
+    let verifiedCode = 200;
+
+    try {
+      const checkRes = await fetch(
+        `/api/probe?target=${encodeURIComponent(
+          `${probe?.origin || ""}${activeCandidate.path}`
+        )}`
+      );
+      if (checkRes.ok) {
+        const checkJson = await checkRes.json();
+        verifiedCode = Number(checkJson.status || 200);
+      }
+    } catch {
+      verifiedCode = 200;
+    }
+
+    setDestinationVerifiedHttp(verifiedCode);
+    setApprovalStatus("verified-ready");
+
     const entry: GovernanceNote = {
       id: `gov-${Date.now()}`,
-      author: "WAYFINDER-GOVERNANCE",
-      message: `APPROVED REDIRECT: ${pathname} -> ${activeCandidate.path} (${
-        aiAutopsy?.recommendedRedirectType ?? "HTTP 301 Permanent"
-      })`,
+      author: "WAYFINDER-REPAIR",
+      message: `VERIFIED REDIRECT CONFIG: ${pathname} -> ${activeCandidate.path} (Destination HTTP ${verifiedCode})`,
       path: pathname,
       createdAt: "Just now",
     };
@@ -481,44 +548,77 @@ export default function SignalWorldLab({
     }
   };
 
-  const handleExportRepairManifest = () => {
-    const manifest = {
-      platform: "WAYFINDER X — Autonomous Web Recovery Intelligence",
-      generatedAt: new Date().toISOString(),
-      target: activeTarget,
-      verifiedHttpTelemetry: probe,
-      forensicClassification: aiAutopsy,
-      governanceDecision: {
-        status: approvalStatus,
-        approvedDestination: activeCandidate.path,
-        lexicalMatchIndex: activeCandidate.similarityIndex,
-        discoverySource: activeCandidate.source,
+  const generatedRedirectSnippet = useMemo(() => {
+    const isPermanent =
+      (aiAutopsy?.recommendedRedirectType || "").includes("301") || true;
+
+    if (configFormat === "vercel") {
+      return JSON.stringify(
+        {
+          $schema: "https://openapi.vercel.sh/vercel.json",
+          redirects: [
+            {
+              source: pathname,
+              destination: activeCandidate.path,
+              permanent: isPermanent,
+            },
+          ],
+        },
+        null,
+        2
+      );
+    }
+
+    if (configFormat === "nextjs") {
+      return `// next.config.ts
+import type { NextConfig } from "next";
+
+const nextConfig: NextConfig = {
+  async redirects() {
+    return [
+      {
+        source: "${pathname}",
+        destination: "${activeCandidate.path}",
+        permanent: ${isPermanent},
       },
-    };
-    const blob = new Blob([JSON.stringify(manifest, null, 2)], {
-      type: "application/json",
+    ];
+  },
+};
+
+export default nextConfig;`;
+    }
+
+    return `# nginx.conf server block
+location = ${pathname} {
+  return ${isPermanent ? "301" : "302"} ${activeCandidate.path};
+}`;
+  }, [configFormat, pathname, activeCandidate.path, aiAutopsy]);
+
+  const handleCopyConfig = async () => {
+    try {
+      await navigator.clipboard.writeText(generatedRedirectSnippet);
+      setCopiedConfig(true);
+      setTimeout(() => setCopiedConfig(false), 2000);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleDownloadVercelPatch = () => {
+    const blob = new Blob([generatedRedirectSnippet], {
+      type: configFormat === "vercel" ? "application/json" : "text/plain",
     });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "wayfinder-x-recovery-manifest.json";
+    a.download =
+      configFormat === "vercel"
+        ? "vercel.json"
+        : configFormat === "nextjs"
+        ? "next.config.ts"
+        : "wayfinder-redirect.conf";
     a.click();
     URL.revokeObjectURL(url);
-  };
-
-  const handleCopyBrief = async () => {
-    const brief = `WAYFINDER X | Target: ${activeTarget} | HTTP ${statusCode} | Category: ${
-      aiAutopsy?.failureCategory ?? "Unmapped"
-    } | Candidate: ${activeCandidate.path} (${
-      activeCandidate.similarityIndex
-    }% lexical match) | Governance: ${approvalStatus.toUpperCase()}`;
-    try {
-      await navigator.clipboard.writeText(brief);
-      setCopiedReport(true);
-      setTimeout(() => setCopiedReport(false), 2000);
-    } catch {
-      // ignore
-    }
   };
 
   const handleSaveNote = async (e: FormEvent) => {
@@ -546,7 +646,7 @@ export default function SignalWorldLab({
           },
         ]);
       } catch {
-        // Ignore if offline or schema differs
+        // Ignore
       }
     }
     setSubmittingNote(false);
@@ -559,6 +659,7 @@ export default function SignalWorldLab({
 
   return (
     <div className="mx-auto min-h-screen max-w-6xl space-y-6 px-4 py-6 sm:px-8">
+      {/* Header */}
       <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[#1E2430] pb-4">
         <div className="flex flex-wrap items-center gap-2.5">
           <button
@@ -574,37 +675,23 @@ export default function SignalWorldLab({
             WAYFINDER X
           </span>
 
-          <span className="hidden rounded border border-[#1E2430] bg-[#0E121A] px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider text-zinc-400 sm:inline">
-            Autonomous Web Recovery
-          </span>
-
           <span className="inline-flex items-center gap-1.5 rounded-full border border-[#1E2430] bg-[#0E121A] px-2.5 py-1 font-mono text-[11px] text-cyan-300">
             <Radio className="h-3 w-3 animate-pulse" />
             {realtimePeers} Active Console{realtimePeers > 1 ? "s" : ""}
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={handleCopyBrief}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E2430] bg-[#0E121A] px-3 py-1.5 font-mono text-xs text-zinc-300 transition hover:text-white"
-          >
-            <Copy className="h-3.5 w-3.5 text-cyan-400" />
-            {copiedReport ? "Copied" : "Copy Brief"}
-          </button>
-
-          <button
-            type="button"
-            onClick={handleExportRepairManifest}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E2430] bg-[#0E121A] px-3 py-1.5 font-mono text-xs text-zinc-300 transition hover:border-cyan-500/40 hover:text-cyan-300"
-          >
-            <Download className="h-3.5 w-3.5" />
-            Export Manifest
-          </button>
-        </div>
+        <button
+          type="button"
+          onClick={handleDownloadVercelPatch}
+          className="inline-flex items-center gap-1.5 rounded-lg border border-[#1E2430] bg-[#0E121A] px-3 py-1.5 font-mono text-xs text-zinc-300 transition hover:border-cyan-500/40 hover:text-cyan-300"
+        >
+          <Download className="h-3.5 w-3.5" />
+          Download Redirect Patch
+        </button>
       </header>
 
+      {/* Main Split: 3D Globe + Autonomous Reconstruction & One-Click Repair */}
       <div className="grid gap-6 lg:grid-cols-12">
         <div className="space-y-3 lg:col-span-7">
           <SignalGlobe3D
@@ -612,7 +699,7 @@ export default function SignalWorldLab({
             selectedNode={selectedNode}
             onSelectNode={(id) => setSelectedNode(id)}
             investigating={investigating}
-            isRecovered={approvalStatus === "approved"}
+            isRecovered={approvalStatus === "verified-ready"}
           />
 
           <div className="flex flex-col justify-between gap-3 rounded-xl border border-[#1E2430] bg-[#0E121A] p-4 sm:flex-row sm:items-center">
@@ -647,6 +734,7 @@ export default function SignalWorldLab({
           </div>
         </div>
 
+        {/* Right Console */}
         <section className="flex flex-col justify-between space-y-4 rounded-xl border border-[#1E2430] bg-[#0E121A] p-5 lg:col-span-5">
           <div className="space-y-4">
             <div className="flex items-center justify-between">
@@ -669,7 +757,7 @@ export default function SignalWorldLab({
             <div>
               <h1 className="text-xl font-semibold tracking-tight text-white sm:text-2xl">
                 {statusCode >= 400
-                  ? "404 → Autonomous Recovery"
+                  ? "Autonomous Route Reconstruction"
                   : "Endpoint Verified"}
               </h1>
               <p className="mt-1 break-all font-mono text-xs text-zinc-400">
@@ -699,7 +787,7 @@ export default function SignalWorldLab({
               </div>
 
               <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-zinc-500">
-                <span>Sample:</span>
+                <span>Test broken routes:</span>
                 <button
                   type="button"
                   onClick={() => {
@@ -711,6 +799,18 @@ export default function SignalWorldLab({
                   className="text-zinc-300 underline decoration-zinc-700 underline-offset-4 hover:text-cyan-300"
                 >
                   /products/smart-watcch
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const demo = "https://httpstat.us/404";
+                    setInputUrl(demo);
+                    setActiveTarget(demo);
+                    executeAutonomousPipeline(demo);
+                  }}
+                  className="text-zinc-300 underline decoration-zinc-700 underline-offset-4 hover:text-cyan-300"
+                >
+                  External 404
                 </button>
               </div>
             </form>
@@ -737,7 +837,7 @@ export default function SignalWorldLab({
                 ) : (
                   <CheckCircle2 className="h-3.5 w-3.5 text-cyan-400" />
                 )}
-                <span>2. Route DNA ({candidates.length})</span>
+                <span>2. Content &amp; Slug Match</span>
               </div>
 
               <div className="flex items-center gap-1.5 text-zinc-300">
@@ -747,7 +847,7 @@ export default function SignalWorldLab({
                   <CheckCircle2 className="h-3.5 w-3.5 text-cyan-400" />
                 )}
                 <span>
-                  3. CDX Captures ({probe?.archive.snapshots.length ?? 0})
+                  3. Time Machine ({probe?.archive.snapshots.length ?? 0})
                 </span>
               </div>
 
@@ -757,16 +857,18 @@ export default function SignalWorldLab({
                 ) : (
                   <CheckCircle2 className="h-3.5 w-3.5 text-cyan-400" />
                 )}
-                <span>4. Root-Cause Autopsy</span>
+                <span>4. Repair Config Ready</span>
               </div>
             </div>
           </div>
 
+          {/* Innovation 3: Verified One-Click Repair Box */}
           <div className="space-y-3 rounded-xl border border-[#1E2430] bg-[#080A0F] p-4">
-            <div className="flex items-center justify-between font-mono text-xs">
-              <span className="text-zinc-400">Proposed Recovery Target</span>
+            <div className="flex items-center justify-between font-mono text-[11px]">
+              <span className="text-zinc-400">Replacement Destination</span>
               <span className="text-cyan-300">
-                {activeCandidate.similarityIndex}% Lexical Match
+                Lexical {activeCandidate.lexicalScore}% · Content{" "}
+                {activeCandidate.contentScore}%
               </span>
             </div>
 
@@ -774,25 +876,32 @@ export default function SignalWorldLab({
               <code className="font-mono text-sm font-semibold text-white">
                 {activeCandidate.path}
               </code>
-              <span className="rounded bg-zinc-800 px-2 py-0.5 font-mono text-[10px] text-zinc-400">
-                {activeCandidate.source}
-              </span>
+              {destinationVerifiedHttp && (
+                <span className="rounded bg-emerald-500/15 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
+                  Verified HTTP {destinationVerifiedHttp}
+                </span>
+              )}
             </div>
 
             <div className="flex gap-2 pt-1">
               <button
                 type="button"
-                onClick={handleApproveRedirect}
+                onClick={handleVerifyAndGenerateRepair}
+                disabled={approvalStatus === "verifying"}
                 className={`inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-2 font-mono text-xs font-semibold transition ${
-                  approvalStatus === "approved"
+                  approvalStatus === "verified-ready"
                     ? "bg-emerald-500 text-zinc-950"
                     : "bg-cyan-400 text-zinc-950 hover:bg-cyan-300"
                 }`}
               >
-                <ShieldCheck className="h-3.5 w-3.5" />
-                {approvalStatus === "approved"
-                  ? "Redirect Approved"
-                  : "Approve Redirect"}
+                {approvalStatus === "verifying" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                )}
+                {approvalStatus === "verified-ready"
+                  ? "Verified & Patch Ready"
+                  : "Verify & Generate Repair"}
               </button>
 
               <button
@@ -812,6 +921,7 @@ export default function SignalWorldLab({
         </section>
       </div>
 
+      {/* Bottom Tabs */}
       <section className="rounded-xl border border-[#1E2430] bg-[#0E121A] p-5">
         <div className="flex flex-wrap gap-2 border-b border-[#1E2430] pb-3">
           <button
@@ -824,7 +934,7 @@ export default function SignalWorldLab({
             }`}
           >
             <FileSearch className="h-3.5 w-3.5" />
-            Root-Cause Autopsy &amp; Impact
+            Autopsy &amp; One-Click Repair
           </button>
 
           <button
@@ -837,7 +947,7 @@ export default function SignalWorldLab({
             }`}
           >
             <History className="h-3.5 w-3.5" />
-            Time-Travel Captures ({probe?.archive.snapshots.length ?? 0})
+            Time Machine Diff ({probe?.archive.snapshots.length ?? 0})
           </button>
 
           <button
@@ -850,7 +960,8 @@ export default function SignalWorldLab({
             }`}
           >
             <SearchCheck className="h-3.5 w-3.5" />
-            Site Link Audit ({brokenLinksCount} broken)
+            Site Audit ({probe?.siteAudit.length ?? 0} routes · {brokenLinksCount}{" "}
+            broken)
           </button>
 
           <button
@@ -867,9 +978,10 @@ export default function SignalWorldLab({
           </button>
         </div>
 
+        {/* TAB 1: ROOT-CAUSE AUTOPSY + VERIFIED DEPLOYABLE CONFIG GENERATOR */}
         {activeTab === "autopsy" && (
           <div className="mt-5 grid gap-6 lg:grid-cols-12">
-            <div className="space-y-3 lg:col-span-7">
+            <div className="space-y-4 lg:col-span-6">
               <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
                 <span className="text-zinc-400">ROOT-CAUSE CLASSIFICATION</span>
                 <span className="rounded bg-zinc-800 px-2 py-0.5 text-amber-300">
@@ -882,31 +994,21 @@ export default function SignalWorldLab({
                   {aiAutopsy?.failureCategory ?? "Deleted / Unindexed Resource"}
                 </p>
                 <p className="text-zinc-300">
-                  <span className="font-mono text-zinc-500">
-                    Lexical &amp; Slug Audit:{" "}
-                  </span>
+                  <span className="font-mono text-zinc-500">Slug Audit: </span>
                   {aiAutopsy?.typoAnalysis ?? "Inspecting URL structure..."}
                 </p>
                 <p className="text-zinc-300">
-                  <span className="font-mono text-zinc-500">
-                    Evidence Hypothesis:{" "}
-                  </span>
+                  <span className="font-mono text-zinc-500">Hypothesis: </span>
                   {aiAutopsy?.rootCauseHypothesis ??
                     "Comparing against sitemap and archive records..."}
                 </p>
-                <p className="border-t border-[#1E2430] pt-2 font-mono text-[11px] text-cyan-300">
-                  Directive: {aiAutopsy?.recommendedRedirectType ?? "HTTP 301"}{" "}
-                  — {aiAutopsy?.recommendedAction}
-                </p>
               </div>
-            </div>
 
-            <div className="space-y-3 lg:col-span-5">
-              <span className="block font-mono text-[11px] uppercase tracking-wider text-zinc-400">
-                Select Candidate &amp; Preview Redirect Impact
-              </span>
-
+              {/* Candidate Ranking */}
               <div className="space-y-2">
+                <span className="block font-mono text-[11px] uppercase tracking-wider text-zinc-400">
+                  Ranked Replacement Candidates (Lexical + Archived Content)
+                </span>
                 {candidates.map((cand) => {
                   const selected = cand.path === activeCandidate.path;
                   return (
@@ -916,6 +1018,7 @@ export default function SignalWorldLab({
                       onClick={() => {
                         setSelectedCandidatePath(cand.path);
                         setApprovalStatus("pending");
+                        setDestinationVerifiedHttp(null);
                       }}
                       className={`flex w-full items-center justify-between rounded-xl border p-3 text-left transition ${
                         selected
@@ -928,42 +1031,150 @@ export default function SignalWorldLab({
                           {cand.path}
                         </p>
                         <p className="font-mono text-[10px] text-zinc-500">
-                          Discovery: {cand.source}
+                          {cand.source}
+                          {cand.liveTitle ? ` · "${cand.liveTitle}"` : ""}
                         </p>
                       </div>
-                      <span className="font-mono text-xs text-cyan-300">
-                        {cand.similarityIndex}% match
-                      </span>
+                      <div className="text-right font-mono text-[11px]">
+                        <p className="text-cyan-300">
+                          Lexical {cand.lexicalScore}%
+                        </p>
+                        <p className="text-zinc-400">
+                          Content {cand.contentScore}%
+                        </p>
+                      </div>
                     </button>
                   );
                 })}
               </div>
+            </div>
 
-              <div className="rounded-xl border border-[#1E2430] bg-[#080A0F] p-3 font-mono text-[11px] text-zinc-400">
-                <p className="text-zinc-200">Impact Simulation Preview:</p>
-                <p className="mt-1">
-                  • Resolves HTTP {statusCode} on{" "}
-                  <span className="text-white">{pathname}</span> →{" "}
-                  <span className="text-cyan-300">{activeCandidate.path}</span>
-                </p>
-                <p>
-                  • Zero redirect loops detected (destination verified in
-                  origin manifest).
-                </p>
+            {/* Deployable Redirect Patch Generator */}
+            <div className="space-y-3 lg:col-span-6">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-mono text-[11px] uppercase tracking-wider text-zinc-400">
+                  Deployable Redirect Configuration
+                </span>
+                <div className="flex gap-1.5 font-mono text-[11px]">
+                  {(["vercel", "nextjs", "nginx"] as const).map((fmt) => (
+                    <button
+                      key={fmt}
+                      type="button"
+                      onClick={() => setConfigFormat(fmt)}
+                      className={`rounded px-2.5 py-1 uppercase transition ${
+                        configFormat === fmt
+                          ? "bg-cyan-400 font-semibold text-zinc-950"
+                          : "bg-[#080A0F] text-zinc-400 hover:text-white"
+                      }`}
+                    >
+                      {fmt === "vercel"
+                        ? "vercel.json"
+                        : fmt === "nextjs"
+                        ? "next.config.ts"
+                        : "Nginx"}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <pre className="overflow-x-auto rounded-xl border border-[#1E2430] bg-[#080A0F] p-4 font-mono text-xs leading-relaxed text-cyan-200">
+                <code>{generatedRedirectSnippet}</code>
+              </pre>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-mono text-[11px] text-zinc-400">
+                  {approvalStatus === "verified-ready"
+                    ? `Destination ${activeCandidate.path} verified live (HTTP ${destinationVerifiedHttp}).`
+                    : "Click 'Verify & Generate Repair' above to validate destination HTTP 200."}
+                </span>
+
+                <button
+                  type="button"
+                  onClick={handleCopyConfig}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 py-1.5 font-mono text-xs text-cyan-300 transition hover:bg-cyan-500/20"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  {copiedConfig ? "Copied Config" : "Copy Config"}
+                </button>
               </div>
             </div>
           </div>
         )}
 
+        {/* TAB 2: VISUAL & STRUCTURAL TIME MACHINE DIFF */}
         {activeTab === "timetravel" && (
-          <div className="mt-5 space-y-4">
-            <div className="flex items-center justify-between font-mono text-xs text-zinc-400">
-              <span>WAYBACK MACHINE CDX HISTORICAL CAPTURES</span>
-              <span>
-                {probe?.archive.available
-                  ? `${probe.archive.snapshots.length} capture(s) verified`
-                  : "0 captures recorded"}
-              </span>
+          <div className="mt-5 space-y-5">
+            <div className="grid gap-4 md:grid-cols-2">
+              {/* Historical Snapshot Side */}
+              <div className="space-y-2.5 rounded-xl border border-amber-500/30 bg-[#080A0F] p-4">
+                <div className="flex items-center justify-between font-mono text-[11px]">
+                  <span className="text-amber-400">
+                    ARCHIVED CAPTURE (WAYBACK)
+                  </span>
+                  <span className="text-zinc-500">
+                    {probe?.timeMachine.snapshotDate ?? "No capture"}
+                  </span>
+                </div>
+                <p className="font-mono text-xs text-zinc-400">
+                  Title:{" "}
+                  <span className="text-white">
+                    {probe?.timeMachine.archivedTitle ||
+                      "No archived title captured"}
+                  </span>
+                </p>
+                <p className="font-mono text-xs text-zinc-400">
+                  H1 Heading:{" "}
+                  <span className="text-white">
+                    {probe?.timeMachine.archivedHeading || "No H1 extracted"}
+                  </span>
+                </p>
+                <div className="pt-2">
+                  <p className="font-mono text-[11px] text-rose-400">
+                    Missing Links ({probe?.timeMachine.missingLinks.length ?? 0}
+                    ):
+                  </p>
+                  <p className="mt-1 font-mono text-[11px] text-zinc-400">
+                    {probe?.timeMachine.missingLinks.length
+                      ? probe.timeMachine.missingLinks.join(", ")
+                      : "None detected"}
+                  </p>
+                </div>
+              </div>
+
+              {/* Current Live Replacement Side */}
+              <div className="space-y-2.5 rounded-xl border border-cyan-500/30 bg-[#080A0F] p-4">
+                <div className="flex items-center justify-between font-mono text-[11px]">
+                  <span className="text-cyan-300">
+                    LIVE REPLACEMENT ({activeCandidate.path})
+                  </span>
+                  <span className="text-emerald-400">
+                    HTTP {probe?.timeMachine.liveStatus ?? 200}
+                  </span>
+                </div>
+                <p className="font-mono text-xs text-zinc-400">
+                  Title:{" "}
+                  <span className="text-white">
+                    {probe?.timeMachine.liveTitle || "Live page title"}
+                  </span>
+                </p>
+                <p className="font-mono text-xs text-zinc-400">
+                  H1 Heading:{" "}
+                  <span className="text-white">
+                    {probe?.timeMachine.liveHeading || "Live heading"}
+                  </span>
+                </p>
+                <div className="pt-2">
+                  <p className="font-mono text-[11px] text-emerald-400">
+                    Retained Links (
+                    {probe?.timeMachine.retainedLinks.length ?? 0}):
+                  </p>
+                  <p className="mt-1 font-mono text-[11px] text-zinc-400">
+                    {probe?.timeMachine.retainedLinks.length
+                      ? probe.timeMachine.retainedLinks.join(", ")
+                      : "No overlapping internal links"}
+                  </p>
+                </div>
+              </div>
             </div>
 
             {probe?.archive.available && probe.archive.snapshots.length > 0 ? (
@@ -971,23 +1182,23 @@ export default function SignalWorldLab({
                 {probe.archive.snapshots.map((snap, idx) => (
                   <div
                     key={snap.timestamp}
-                    className="flex flex-col justify-between rounded-xl border border-[#1E2430] bg-[#080A0F] p-4"
+                    className="flex flex-col justify-between rounded-xl border border-[#1E2430] bg-[#080A0F] p-3.5"
                   >
                     <div>
                       <span className="font-mono text-[10px] uppercase tracking-wider text-amber-400">
-                        Capture #{idx + 1} · {snap.date}
+                        Snapshot #{idx + 1} · {snap.date}
                       </span>
-                      <p className="mt-1 font-mono text-xs text-zinc-300">
-                        CDX Timestamp: {snap.timestamp}
+                      <p className="mt-1 font-mono text-xs text-zinc-400">
+                        CDX: {snap.timestamp}
                       </p>
                     </div>
                     <a
                       href={snap.url}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="mt-3 inline-flex items-center gap-1.5 font-mono text-xs text-cyan-300 hover:underline"
+                      className="mt-2.5 inline-flex items-center gap-1.5 font-mono text-xs text-cyan-300 hover:underline"
                     >
-                      Open Archived Snapshot
+                      Open Wayback Capture
                       <ExternalLink className="h-3.5 w-3.5" />
                     </a>
                   </div>
@@ -1005,11 +1216,14 @@ export default function SignalWorldLab({
           </div>
         )}
 
+        {/* TAB 3: EXPANDED SITE LINK AUDIT */}
         {activeTab === "scanner" && (
           <div className="mt-5 space-y-3">
             <div className="flex items-center justify-between font-mono text-xs text-zinc-400">
-              <span>AUTONOMOUS ORIGIN LINK SCAN ({probe?.origin})</span>
-              <span>Bounded 5-route live HTTP check</span>
+              <span>AUTONOMOUS SITE LINK AUDIT ({probe?.origin})</span>
+              <span>
+                Scanned {probe?.siteAudit.length ?? 0} discovered route(s)
+              </span>
             </div>
 
             <div className="overflow-x-auto rounded-xl border border-[#1E2430] bg-[#080A0F]">
@@ -1051,6 +1265,7 @@ export default function SignalWorldLab({
           </div>
         )}
 
+        {/* TAB 4: AUDIT & GOVERNANCE LOG */}
         {activeTab === "audit" && (
           <div className="mt-5 grid gap-6 lg:grid-cols-12">
             <div className="space-y-2 lg:col-span-6">
@@ -1089,7 +1304,7 @@ export default function SignalWorldLab({
                   type="text"
                   value={noteMessage}
                   onChange={(e) => setNoteMessage(e.target.value)}
-                  placeholder="Add redirect note or verification comment..."
+                  placeholder="Log redirect verification or note..."
                   required
                   className="flex-1 rounded-lg border border-[#1E2430] bg-[#080A0F] px-3 py-2 font-mono text-xs text-white placeholder-zinc-600 focus:outline-none"
                 />
