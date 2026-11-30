@@ -181,7 +181,6 @@ export default function SignalGlobe3D({
 
       ctx.clearRect(0, 0, width, height);
 
-      // Ambient atmospheric glow
       const haloGrad = ctx.createRadialGradient(
         cx,
         cy,
@@ -198,7 +197,6 @@ export default function SignalGlobe3D({
       ctx.fillStyle = haloGrad;
       ctx.fillRect(0, 0, width, height);
 
-      // 70% Safe Threshold Orbit Ring
       ctx.save();
       ctx.setLineDash([4, 5]);
       ctx.beginPath();
@@ -208,7 +206,6 @@ export default function SignalGlobe3D({
       ctx.stroke();
       ctx.restore();
 
-      // Core shaded charcoal sphere
       const sphereGrad = ctx.createRadialGradient(
         cx - radius * 0.28,
         cy - radius * 0.28,
@@ -231,7 +228,6 @@ export default function SignalGlobe3D({
         : "rgba(56, 189, 248, 0.35)";
       ctx.stroke();
 
-      // Latitude & longitude wireframe lines
       for (const lat of [-0.55, 0, 0.55]) {
         const ringR = Math.sqrt(Math.max(0, 1 - lat * lat));
         ctx.beginPath();
@@ -261,7 +257,6 @@ export default function SignalGlobe3D({
         ctx.stroke();
       }
 
-      // Surface dots
       for (const dot of SURFACE_DOTS) {
         const rDot = rotatePoint(dot, yaw, pitch);
         if (rDot.z < -0.1) continue;
@@ -278,7 +273,6 @@ export default function SignalGlobe3D({
         ctx.fill();
       }
 
-      // Project nodes: radial orbit distance encodes confidence (70%+ sits inside threshold ring)
       const projected = nodes.map((node) => {
         const base = BASE_NODE_COORDS[node.id] || { x: 0, y: 0, z: 1 };
         let radialMultiplier = 1.0;
@@ -309,7 +303,6 @@ export default function SignalGlobe3D({
 
       const targetProj = projected.find((n) => n.id === "target");
 
-      // Draw arcs with a bright neon glow along the winning route
       if (targetProj) {
         for (const item of projected) {
           if (item.id === "target") continue;
@@ -332,7 +325,6 @@ export default function SignalGlobe3D({
           if (isLowConf) ctx.setLineDash([5, 5]);
 
           if (isWinningRoute) {
-            // Outer emerald glow pass along winning route
             ctx.beginPath();
             ctx.moveTo(targetProj.sx, targetProj.sy);
             ctx.quadraticCurveTo(midX, midY, item.sx, item.sy);
@@ -354,7 +346,6 @@ export default function SignalGlobe3D({
             ctx.lineWidth = isWinningRoute ? 2.8 : 1.8;
             ctx.stroke();
 
-            // Traveling light pulse along the route
             const t = (phase * (isWinningRoute ? 0.45 : 0.2)) % 1;
             const invT = 1 - t;
             const px =
