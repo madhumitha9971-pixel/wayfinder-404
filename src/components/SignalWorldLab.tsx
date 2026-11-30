@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useMemo, useState, FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
@@ -22,7 +22,6 @@ import {
   Radio,
   Share2,
   ShieldAlert,
-  ShieldCheck,
   Sparkles,
   Terminal,
   XCircle,
@@ -74,14 +73,18 @@ function displayUrl(raw: string) {
       const u = new URL(raw);
       return `${u.hostname}${u.pathname}`;
     }
-  } catch {}
+  } catch {
+    // fallback
+  }
   return raw.startsWith("/") ? raw : `/${raw}`;
 }
 
 function getPath(raw: string) {
   try {
     if (raw.startsWith("http")) return new URL(raw).pathname || "/";
-  } catch {}
+  } catch {
+    // fallback
+  }
   return raw.startsWith("/") ? raw : `/${raw}`;
 }
 
@@ -118,8 +121,8 @@ function getTier(c: Candidate, parent: string) {
     badge: "border-emerald-500/40 bg-emerald-500/15 text-emerald-300",
     summary:
       c.source === "wayback-archive"
-        ? `Confirmed via Wayback snapshot match (${c.recoveryConfidence}% ≥ ${SAFE_THRESHOLD}% threshold) and live HTTP 200 probe.`
-        : `Strong slug & directory alignment under ${parent} (${c.recoveryConfidence}% ≥ ${SAFE_THRESHOLD}% threshold).`,
+        ? `Confirmed via Wayback snapshot match (${c.recoveryConfidence}% >= ${SAFE_THRESHOLD}% threshold) and live HTTP 200 probe.`
+        : `Strong slug & directory alignment under ${parent} (${c.recoveryConfidence}% >= ${SAFE_THRESHOLD}% threshold).`,
     safe: true,
   };
 }
@@ -133,7 +136,6 @@ export default function SignalWorldLab({
 }) {
   const router = useRouter();
 
-  // Default to the 89% Archive Snapshot Recovery hero scenario on initial visit
   const startUrl = useMemo(() => {
     const clean = (initialTarget || "").split("?")[0].replace(/\/+$/, "");
     if (clean === "/archive/missing-resource") return "/archive/missing-resource";
@@ -232,7 +234,6 @@ export default function SignalWorldLab({
 
   const executeLiveChecks = useCallback(
     async (
-      targetDisplay: string,
       cand: Candidate,
       candTier: ReturnType<typeof getTier>,
       origStatus: number,
@@ -327,7 +328,9 @@ export default function SignalWorldLab({
             }),
           });
           if (res.ok) appliedCode = 308;
-        } catch {}
+        } catch {
+          // ignore
+        }
       }
 
       setChecks([
@@ -367,7 +370,9 @@ export default function SignalWorldLab({
         if (res.ok && !data.error) {
           fetched = data;
         }
-      } catch {}
+      } catch {
+        // fallback below
+      }
 
       const fallback44Candidate: Candidate = {
         path: "/",
@@ -435,7 +440,6 @@ export default function SignalWorldLab({
           },
         };
       } else {
-        // Normalize any weak fallback to clear 44% confidence so numbers stay 100% consistent
         const normalizedRoutes = finalProbe.discoveredRoutes.map((r) =>
           r.isWeakFallback && r.recoveryConfidence < SAFE_THRESHOLD
             ? {
@@ -469,9 +473,7 @@ export default function SignalWorldLab({
       setSelectedNode(top && !top.isWeakFallback ? "candidate" : "target");
       setScanning(false);
 
-      // Automatically execute the 5 verification checks live right after scan completes
       await executeLiveChecks(
-        displayUrl(target),
         top,
         topTier,
         finalProbe.status,
@@ -538,7 +540,7 @@ export default function SignalWorldLab({
         tag: `Policy · ${tier.code}`,
         evidenceTitle:
           status === "verified" && proof
-            ? `Verified Chain: 404 → ${proof.code} → 200 · ${proof.ms} ms`
+            ? `Verified Chain: 404 -> ${proof.code} -> 200 · ${proof.ms} ms`
             : `Recommended Policy: ${tier.policy}`,
         evidenceDetail:
           status === "verified"
@@ -600,7 +602,7 @@ export default function SignalWorldLab({
 
   const handleCopyProof = () => {
     if (!proof) return;
-    const summary = `Wayfinder Verified Recovery: ${shownTarget} (${proof.orig} → ${proof.code} → 200 OK in ${proof.ms} ms) → ${proof.dest}`;
+    const summary = `Wayfinder Verified Recovery: ${shownTarget} (${proof.orig} -> ${proof.code} -> 200 OK in ${proof.ms} ms) -> ${proof.dest}`;
     navigator.clipboard?.writeText(summary);
     setCopiedProof(true);
     setTimeout(() => setCopiedProof(false), 2000);
@@ -608,7 +610,7 @@ export default function SignalWorldLab({
 
   const handleShareProof = async () => {
     if (!proof) return;
-    const summary = `Wayfinder Verified Recovery: ${shownTarget} (${proof.orig} → ${proof.code} → 200 OK in ${proof.ms} ms) → ${proof.dest}`;
+    const summary = `Wayfinder Verified Recovery: ${shownTarget} (${proof.orig} -> ${proof.code} -> 200 OK in ${proof.ms} ms) -> ${proof.dest}`;
     if (typeof navigator !== "undefined" && navigator.share) {
       try {
         await navigator.share({
@@ -619,7 +621,9 @@ export default function SignalWorldLab({
         setSharedProof(true);
         setTimeout(() => setSharedProof(false), 2000);
         return;
-      } catch {}
+      } catch {
+        // fallback to copy
+      }
     }
     handleCopyProof();
     setSharedProof(true);
@@ -756,7 +760,6 @@ export default function SignalWorldLab({
           </div>
 
           <div className="min-w-0 space-y-5 lg:col-span-6">
-            {/* 01 — Link Diagnosis + 70% Safe Threshold Meter */}
             <section className="rounded-2xl border border-slate-800 bg-[#111622] p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-base font-semibold text-white sm:text-lg">
@@ -785,7 +788,6 @@ export default function SignalWorldLab({
                   </span>
                 </div>
 
-                {/* One-line threshold explanation */}
                 <p
                   className={`text-sm font-medium ${
                     tier.safe ? "text-emerald-300" : "text-amber-300"
@@ -796,7 +798,6 @@ export default function SignalWorldLab({
                     : `${confidenceValue}% is below the ${SAFE_THRESHOLD}% safe threshold — blocked to prevent soft-404 errors (HTTP 410 recommended).`}
                 </p>
 
-                {/* Visual Confidence Bar with 70% Safe Threshold Marker */}
                 <div className="pt-1">
                   <div className="mb-1.5 flex items-center justify-between font-mono text-xs">
                     <span className="text-slate-400">
@@ -816,7 +817,6 @@ export default function SignalWorldLab({
                       }`}
                       style={{ width: `${confidenceValue}%` }}
                     />
-                    {/* Vertical 70% threshold marker */}
                     <div
                       style={{ left: `${SAFE_THRESHOLD}%` }}
                       className="absolute -top-1.5 bottom-[-6px] w-0.5 bg-cyan-300 shadow-[0_0_8px_rgba(34,211,238,0.9)]"
@@ -826,7 +826,6 @@ export default function SignalWorldLab({
               </div>
             </section>
 
-            {/* 02 — Candidate Routes */}
             <section className="space-y-3 rounded-2xl border border-slate-800 bg-[#111622] p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-base font-semibold text-white sm:text-lg">
@@ -834,8 +833,8 @@ export default function SignalWorldLab({
                 </h2>
                 <span className="text-xs text-slate-400">
                   {hasReliable
-                    ? `${strongList.length} verified match (≥ ${SAFE_THRESHOLD}%)`
-                    : `0 matches ≥ ${SAFE_THRESHOLD}%`}
+                    ? `${strongList.length} verified match (>= ${SAFE_THRESHOLD}%)`
+                    : `0 matches >= ${SAFE_THRESHOLD}%`}
                 </span>
               </div>
 
@@ -845,7 +844,7 @@ export default function SignalWorldLab({
                     <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-amber-400" />
                     <div>
                       <p className="text-sm font-semibold text-white">
-                        No verified replacement ≥ {SAFE_THRESHOLD}% for{" "}
+                        No verified replacement &gt;= {SAFE_THRESHOLD}% for{" "}
                         <code className="text-amber-300">{pathname}</code>
                       </p>
                       <p className="mt-1 text-sm text-slate-300">
@@ -864,15 +863,18 @@ export default function SignalWorldLab({
                       <History className="h-4 w-4 text-amber-400" />
                       Check Wayback Archive
                     </button>
-                    <a
-                      href={parentPath}
-                      target="_blank"
-                      rel="noopener noreferrer"
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInputUrl(parentPath);
+                        setActiveTarget(parentPath);
+                        runScan(parentPath);
+                      }}
                       className="inline-flex min-h-[40px] items-center gap-2 rounded-xl border border-slate-700 bg-[#111622] px-3 py-2 text-xs font-medium text-slate-200 hover:border-cyan-400/50"
                     >
                       <FolderOpen className="h-4 w-4 text-cyan-400" />
-                      Open Parent ({parentPath})
-                    </a>
+                      Scan Parent ({parentPath})
+                    </button>
                     <button
                       type="button"
                       onClick={() => setShowEvidence(true)}
@@ -1010,7 +1012,6 @@ export default function SignalWorldLab({
               })}
             </section>
 
-            {/* 03 — Live Safety Checks & Verified Proof Card */}
             <section className="space-y-4 rounded-2xl border border-slate-800 bg-[#111622] p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-base font-semibold text-white sm:text-lg">
@@ -1044,7 +1045,6 @@ export default function SignalWorldLab({
                         const checked = e.target.checked;
                         setOverrideWeak(checked);
                         executeLiveChecks(
-                          shownTarget,
                           activeCand,
                           tier,
                           probe?.status ?? 404,
@@ -1061,7 +1061,6 @@ export default function SignalWorldLab({
                 </div>
               )}
 
-              {/* Live 5-Check Proof Grid with Timings */}
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {checks.map((chk) => (
                   <div
@@ -1105,7 +1104,6 @@ export default function SignalWorldLab({
                 ))}
               </div>
 
-              {/* Final Verified Proof Card */}
               {proof && (
                 <div className="space-y-3 rounded-xl border border-emerald-400/50 bg-emerald-500/10 p-4 text-sm shadow-sm shadow-emerald-500/10">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1137,7 +1135,6 @@ export default function SignalWorldLab({
                     </div>
                   </div>
 
-                  {/* Hero Proof Strip: 404 -> 301 -> 200 · 84 ms ✓ Verified */}
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/35 bg-[#0B0E14] px-3.5 py-3 font-mono text-xs sm:text-sm">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="rounded bg-rose-500/20 px-2 py-0.5 font-semibold text-rose-300">
@@ -1172,7 +1169,6 @@ export default function SignalWorldLab({
                       type="button"
                       onClick={() =>
                         executeLiveChecks(
-                          shownTarget,
                           activeCand,
                           tier,
                           probe?.status ?? 404,
@@ -1204,7 +1200,6 @@ export default function SignalWorldLab({
           </div>
         </div>
 
-        {/* 04 — Technical Evidence */}
         <section className="rounded-2xl border border-slate-800 bg-[#111622]">
           <button
             type="button"
