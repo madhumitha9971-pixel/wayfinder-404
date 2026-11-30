@@ -34,11 +34,11 @@ interface ProjectedHit {
 }
 
 const BASE_NODE_COORDS: Record<NodeKey, Vec3> = {
-  target: { x: -0.26, y: 0.24, z: 0.93 },
-  parent: { x: -0.76, y: 0.46, z: 0.46 },
-  candidate: { x: 0.66, y: 0.34, z: 0.67 },
-  redirect: { x: 0.46, y: -0.6, z: 0.65 },
-  archive: { x: -0.54, y: -0.52, z: 0.66 },
+  target: { x: -0.22, y: 0.34, z: 0.91 },
+  parent: { x: -0.78, y: 0.56, z: 0.28 },
+  candidate: { x: 0.68, y: 0.28, z: 0.68 },
+  redirect: { x: 0.54, y: -0.62, z: 0.57 },
+  archive: { x: -0.58, y: -0.54, z: 0.61 },
 };
 
 const STATUS_PALETTE: Record<
@@ -121,8 +121,8 @@ export default function SignalGlobe3D({
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rotationRef = useRef<{ yaw: number; pitch: number }>({
-    yaw: 0.12,
-    pitch: 0.14,
+    yaw: 0.06,
+    pitch: 0.12,
   });
   const zoomRef = useRef<number>(1.0);
   const [zoomDisplay, setZoomDisplay] = useState<number>(100);
@@ -170,14 +170,17 @@ export default function SignalGlobe3D({
       }
 
       if (!isDraggingRef.current) {
-        rotationRef.current.yaw += investigating ? 0.007 : 0.0016;
+        // Gentle oscillation keeps all 5 node labels cleanly visible in front
+        phase += investigating ? 0.05 : 0.024;
+        rotationRef.current.yaw = Math.sin(phase * 0.35) * 0.28;
+      } else {
+        phase += 0.03;
       }
-      phase += 0.032;
 
       const { yaw, pitch } = rotationRef.current;
       const cx = width / 2;
       const cy = height / 2;
-      const radius = Math.min(width, height) * 0.35 * zoomRef.current;
+      const radius = Math.min(width, height) * 0.34 * zoomRef.current;
 
       ctx.clearRect(0, 0, width, height);
 
@@ -197,11 +200,12 @@ export default function SignalGlobe3D({
       ctx.fillStyle = haloGrad;
       ctx.fillRect(0, 0, width, height);
 
+      // 70% Safe Threshold Orbit Ring
       ctx.save();
       ctx.setLineDash([4, 5]);
       ctx.beginPath();
       ctx.arc(cx, cy, radius * 1.12, 0, Math.PI * 2);
-      ctx.strokeStyle = "rgba(56, 189, 248, 0.26)";
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.28)";
       ctx.lineWidth = 1.1;
       ctx.stroke();
       ctx.restore();
@@ -346,7 +350,7 @@ export default function SignalGlobe3D({
             ctx.lineWidth = isWinningRoute ? 2.8 : 1.8;
             ctx.stroke();
 
-            const t = (phase * (isWinningRoute ? 0.45 : 0.2)) % 1;
+            const t = (phase * (isWinningRoute ? 0.55 : 0.25)) % 1;
             const invT = 1 - t;
             const px =
               invT * invT * targetProj.sx +
@@ -365,7 +369,7 @@ export default function SignalGlobe3D({
             ctx.strokeStyle =
               selectedNode === item.id
                 ? "rgba(56, 189, 248, 0.75)"
-                : "rgba(148, 163, 184, 0.28)";
+                : "rgba(148, 163, 184, 0.3)";
             ctx.lineWidth = selectedNode === item.id ? 2 : 1.2;
             ctx.stroke();
           }
@@ -375,18 +379,19 @@ export default function SignalGlobe3D({
 
       projected.sort((a, b) => a.rot.z - b.rot.z);
       const newHits: ProjectedHit[] = [];
+      const placedBoxes: Array<{ x: number; y: number; w: number; h: number }> = [];
 
       for (const item of projected) {
-        const isFront = item.rot.z >= -0.25;
+        const isFront = item.rot.z >= -0.35;
         const isSelected = item.id === selectedNode || item.id === hoveredNode;
         const isKeyNode = item.id === "target" || item.id === "candidate";
         const palette = STATUS_PALETTE[item.status];
-        const nodeRadius = isSelected ? 11 : isKeyNode ? 9.5 : isFront ? 8 : 6.5;
+        const nodeRadius = isSelected ? 11 : isKeyNode ? 9.5 : 8;
 
         newHits.push({ id: item.id, x: item.sx, y: item.sy, z: item.rot.z });
 
         ctx.save();
-        ctx.globalAlpha = isFront ? 1 : 0.55;
+        ctx.globalAlpha = isFront ? 1 : 0.78;
 
         if (isSelected || isKeyNode) {
           const pulseR =
@@ -408,33 +413,47 @@ export default function SignalGlobe3D({
         ctx.fillStyle = palette.core;
         ctx.fill();
 
-        if (isFront || isSelected) {
-          ctx.font = "600 12px ui-monospace, SFMono-Regular, Menlo, monospace";
-          const textMetrics = ctx.measureText(item.tag);
-          const padX = 8;
-          const pillW = textMetrics.width + padX * 2;
-          const pillH = 23;
-          let pillX = item.sx + nodeRadius + 8;
-          if (pillX + pillW > width - 8) {
-            pillX = item.sx - nodeRadius - 8 - pillW;
-          }
-          pillX = Math.max(8, pillX);
-          const pillY = Math.max(
-            8,
-            Math.min(height - pillH - 8, item.sy - pillH / 2)
-          );
+        // Always render label pill for every node with collision avoidance
+        ctx.font = "600 11.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+        const textMetrics = ctx.measureText(item.tag);
+        const padX = 8;
+        const pillW = textMetrics.width + padX * 2;
+        const pillH = 22;
 
-          ctx.fillStyle = "rgba(11, 16, 26, 0.94)";
-          ctx.beginPath();
-          ctx.roundRect(pillX, pillY, pillW, pillH, 6);
-          ctx.fill();
-          ctx.lineWidth = 1.2;
-          ctx.strokeStyle = isSelected ? palette.core : "rgba(71, 85, 105, 0.75)";
-          ctx.stroke();
-
-          ctx.fillStyle = isSelected ? "#ffffff" : "#e2e8f0";
-          ctx.fillText(item.tag, pillX + padX, pillY + 15.5);
+        let pillX =
+          item.sx >= cx ? item.sx + nodeRadius + 7 : item.sx - nodeRadius - 7 - pillW;
+        if (pillX + pillW > width - 8) {
+          pillX = item.sx - nodeRadius - 7 - pillW;
         }
+        if (pillX < 8) {
+          pillX = item.sx + nodeRadius + 7;
+        }
+        pillX = Math.max(8, Math.min(width - pillW - 8, pillX));
+
+        let pillY = Math.max(
+          8,
+          Math.min(height - pillH - 8, item.sy - pillH / 2)
+        );
+
+        for (const box of placedBoxes) {
+          const overlapX = pillX < box.x + box.w + 4 && pillX + pillW + 4 > box.x;
+          const overlapY = pillY < box.y + box.h + 4 && pillY + pillH + 4 > box.y;
+          if (overlapX && overlapY) {
+            pillY = Math.min(height - pillH - 8, box.y + box.h + 6);
+          }
+        }
+        placedBoxes.push({ x: pillX, y: pillY, w: pillW, h: pillH });
+
+        ctx.fillStyle = "rgba(11, 16, 26, 0.94)";
+        ctx.beginPath();
+        ctx.roundRect(pillX, pillY, pillW, pillH, 6);
+        ctx.fill();
+        ctx.lineWidth = 1.2;
+        ctx.strokeStyle = isSelected ? palette.core : "rgba(71, 85, 105, 0.8)";
+        ctx.stroke();
+
+        ctx.fillStyle = isSelected ? "#ffffff" : "#e2e8f0";
+        ctx.fillText(item.tag, pillX + padX, pillY + 15);
 
         ctx.restore();
       }
@@ -546,7 +565,7 @@ export default function SignalGlobe3D({
           <button
             type="button"
             onClick={() => {
-              rotationRef.current = { yaw: 0.12, pitch: 0.14 };
+              rotationRef.current = { yaw: 0.06, pitch: 0.12 };
               zoomRef.current = 1.0;
               setZoomDisplay(100);
             }}
