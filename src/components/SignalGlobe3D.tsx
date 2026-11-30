@@ -50,28 +50,28 @@ const STATUS_PALETTE: Record<
     ring: "rgba(251, 113, 133, 0.6)",
     glow: "rgba(251, 113, 133, 0.32)",
     pill: "border-rose-500/40 bg-rose-500/15 text-rose-200",
-    badge: "bg-rose-500/20 text-rose-300 border-rose-500/40",
+    badge: "bg-rose-500/20 text-rose-200 border-rose-500/40",
   },
   recovered: {
     core: "#34d399",
     ring: "rgba(52, 211, 153, 0.65)",
     glow: "rgba(52, 211, 153, 0.35)",
     pill: "border-emerald-500/40 bg-emerald-500/15 text-emerald-200",
-    badge: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40",
+    badge: "bg-emerald-500/20 text-emerald-200 border-emerald-500/40",
   },
   archive: {
     core: "#fbbf24",
     ring: "rgba(251, 191, 36, 0.6)",
     glow: "rgba(251, 191, 36, 0.3)",
     pill: "border-amber-500/40 bg-amber-500/15 text-amber-200",
-    badge: "bg-amber-500/20 text-amber-300 border-amber-500/40",
+    badge: "bg-amber-500/20 text-amber-200 border-amber-500/40",
   },
   neutral: {
     core: "#38bdf8",
     ring: "rgba(56, 189, 248, 0.5)",
     glow: "rgba(56, 189, 248, 0.25)",
-    pill: "border-slate-600/60 bg-slate-800/75 text-slate-200",
-    badge: "bg-cyan-500/15 text-cyan-300 border-cyan-500/40",
+    pill: "border-slate-600/70 bg-slate-800/80 text-slate-200",
+    badge: "bg-cyan-500/15 text-cyan-200 border-cyan-500/40",
   },
 };
 
@@ -170,7 +170,6 @@ export default function SignalGlobe3D({
       }
 
       if (!isDraggingRef.current) {
-        // Gentle oscillation keeps all 5 node labels cleanly visible in front
         phase += investigating ? 0.05 : 0.024;
         rotationRef.current.yaw = Math.sin(phase * 0.35) * 0.28;
       } else {
@@ -379,14 +378,15 @@ export default function SignalGlobe3D({
 
       projected.sort((a, b) => a.rot.z - b.rot.z);
       const newHits: ProjectedHit[] = [];
-      const placedBoxes: Array<{ x: number; y: number; w: number; h: number }> = [];
+      const placedBoxes: Array<{ x: number; y: number; w: number; h: number }> =
+        [];
 
       for (const item of projected) {
         const isFront = item.rot.z >= -0.35;
         const isSelected = item.id === selectedNode || item.id === hoveredNode;
         const isKeyNode = item.id === "target" || item.id === "candidate";
         const palette = STATUS_PALETTE[item.status];
-        const nodeRadius = isSelected ? 11 : isKeyNode ? 9.5 : 8;
+        const nodeRadius = isSelected ? 10.5 : isKeyNode ? 9 : 7.5;
 
         newHits.push({ id: item.id, x: item.sx, y: item.sy, z: item.rot.z });
 
@@ -395,16 +395,16 @@ export default function SignalGlobe3D({
 
         if (isSelected || isKeyNode) {
           const pulseR =
-            nodeRadius + (isSelected ? 6.5 + Math.sin(phase * 1.4) * 2.5 : 5);
+            nodeRadius + (isSelected ? 6 + Math.sin(phase * 1.4) * 2.2 : 4.5);
           ctx.beginPath();
           ctx.arc(item.sx, item.sy, pulseR, 0, Math.PI * 2);
           ctx.strokeStyle = palette.ring;
-          ctx.lineWidth = isSelected ? 2.4 : 1.5;
+          ctx.lineWidth = isSelected ? 2.2 : 1.5;
           ctx.stroke();
         }
 
         ctx.beginPath();
-        ctx.arc(item.sx, item.sy, nodeRadius + 6, 0, Math.PI * 2);
+        ctx.arc(item.sx, item.sy, nodeRadius + 5, 0, Math.PI * 2);
         ctx.fillStyle = palette.glow;
         ctx.fill();
 
@@ -413,15 +413,17 @@ export default function SignalGlobe3D({
         ctx.fillStyle = palette.core;
         ctx.fill();
 
-        // Always render label pill for every node with collision avoidance
-        ctx.font = "600 11.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+        // Collision-free label pill for every node
+        ctx.font = "600 12px ui-monospace, SFMono-Regular, Menlo, monospace";
         const textMetrics = ctx.measureText(item.tag);
         const padX = 8;
         const pillW = textMetrics.width + padX * 2;
         const pillH = 22;
 
         let pillX =
-          item.sx >= cx ? item.sx + nodeRadius + 7 : item.sx - nodeRadius - 7 - pillW;
+          item.sx >= cx
+            ? item.sx + nodeRadius + 7
+            : item.sx - nodeRadius - 7 - pillW;
         if (pillX + pillW > width - 8) {
           pillX = item.sx - nodeRadius - 7 - pillW;
         }
@@ -436,8 +438,10 @@ export default function SignalGlobe3D({
         );
 
         for (const box of placedBoxes) {
-          const overlapX = pillX < box.x + box.w + 4 && pillX + pillW + 4 > box.x;
-          const overlapY = pillY < box.y + box.h + 4 && pillY + pillH + 4 > box.y;
+          const overlapX =
+            pillX < box.x + box.w + 4 && pillX + pillW + 4 > box.x;
+          const overlapY =
+            pillY < box.y + box.h + 4 && pillY + pillH + 4 > box.y;
           if (overlapX && overlapY) {
             pillY = Math.min(height - pillH - 8, box.y + box.h + 6);
           }
@@ -449,10 +453,10 @@ export default function SignalGlobe3D({
         ctx.roundRect(pillX, pillY, pillW, pillH, 6);
         ctx.fill();
         ctx.lineWidth = 1.2;
-        ctx.strokeStyle = isSelected ? palette.core : "rgba(71, 85, 105, 0.8)";
+        ctx.strokeStyle = isSelected ? palette.core : "rgba(71, 85, 105, 0.85)";
         ctx.stroke();
 
-        ctx.fillStyle = isSelected ? "#ffffff" : "#e2e8f0";
+        ctx.fillStyle = isSelected ? "#ffffff" : "#f1f5f9";
         ctx.fillText(item.tag, pillX + padX, pillY + 15);
 
         ctx.restore();
@@ -533,12 +537,12 @@ export default function SignalGlobe3D({
     <div className="overflow-hidden rounded-2xl border border-slate-800 bg-[#111622]">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-4 py-3">
         <div>
-          <div className="flex items-center gap-2 text-sm font-semibold text-white">
+          <div className="flex items-center gap-2 text-base font-semibold text-white">
             <Compass className="h-4 w-4 text-cyan-400" />
-            <span>3D Recovery Evidence Globe</span>
+            <span>3D Evidence Globe</span>
           </div>
-          <p className="mt-0.5 text-xs text-slate-400">
-            Dashed ring = 70% threshold · Tap any node for evidence
+          <p className="mt-0.5 text-sm text-slate-300">
+            Dashed ring = 70% gate · Tap any node
           </p>
         </div>
 
@@ -547,18 +551,18 @@ export default function SignalGlobe3D({
             type="button"
             onClick={() => updateZoom(-0.15)}
             aria-label="Zoom out"
-            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-700/80 bg-[#161D2C] text-slate-300 hover:border-cyan-400/50 hover:text-white"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-700 bg-[#161D2C] text-slate-200 hover:border-cyan-400/50 hover:text-white"
           >
             <Minus className="h-4 w-4" />
           </button>
-          <span className="min-w-[46px] text-center font-mono text-xs text-slate-400">
+          <span className="min-w-[46px] text-center font-mono text-sm text-slate-300">
             {zoomDisplay}%
           </span>
           <button
             type="button"
             onClick={() => updateZoom(0.15)}
             aria-label="Zoom in"
-            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-700/80 bg-[#161D2C] text-slate-300 hover:border-cyan-400/50 hover:text-white"
+            className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-700 bg-[#161D2C] text-slate-200 hover:border-cyan-400/50 hover:text-white"
           >
             <Plus className="h-4 w-4" />
           </button>
@@ -569,7 +573,7 @@ export default function SignalGlobe3D({
               zoomRef.current = 1.0;
               setZoomDisplay(100);
             }}
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-700/80 bg-[#161D2C] px-2.5 text-xs font-medium text-slate-300 hover:border-cyan-400/50 hover:text-white"
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-700 bg-[#161D2C] px-2.5 text-sm font-medium text-slate-200 hover:border-cyan-400/50 hover:text-white"
           >
             <RotateCcw className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Reset</span>
@@ -577,9 +581,10 @@ export default function SignalGlobe3D({
         </div>
       </div>
 
+      {/* Compact mobile height (250px) so Hero Verdict stays above the fold */}
       <div
         onWheel={(e) => updateZoom(e.deltaY < 0 ? 0.08 : -0.08)}
-        className="relative h-[370px] w-full bg-[#0D121C] sm:h-[430px]"
+        className="relative h-[250px] w-full bg-[#0D121C] sm:h-[360px]"
       >
         <canvas
           ref={canvasRef}
@@ -600,10 +605,10 @@ export default function SignalGlobe3D({
               key={node.id}
               type="button"
               onClick={() => onSelectNode(node.id)}
-              className={`min-h-[38px] rounded-xl border px-3 py-1.5 font-mono text-xs font-medium transition ${
+              className={`min-h-[38px] rounded-xl border px-3 py-1.5 font-mono text-sm font-medium transition ${
                 active
                   ? "border-cyan-400 bg-cyan-400/20 text-white shadow-sm"
-                  : `${style.pill} opacity-90 hover:opacity-100`
+                  : `${style.pill} opacity-95 hover:opacity-100`
               }`}
             >
               {node.tag}
@@ -617,12 +622,12 @@ export default function SignalGlobe3D({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <ShieldCheck className="h-4 w-4 text-cyan-400" />
-              <span className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                Node Evidence Inspector
+              <span className="text-sm font-semibold text-slate-200">
+                Node Inspector
               </span>
             </div>
             <span
-              className={`rounded-md border px-2.5 py-0.5 font-mono text-xs font-medium ${activeStyle.badge}`}
+              className={`rounded-md border px-2.5 py-0.5 font-mono text-sm font-medium ${activeStyle.badge}`}
             >
               {activeInspectNode.tag}
             </span>
@@ -631,7 +636,7 @@ export default function SignalGlobe3D({
           <p className="mt-2 break-all font-mono text-sm font-semibold text-white">
             {activeInspectNode.evidenceTitle}
           </p>
-          <p className="mt-1 text-sm leading-relaxed text-slate-300">
+          <p className="mt-1 text-sm leading-relaxed text-slate-200">
             {activeInspectNode.evidenceDetail}
           </p>
         </div>
