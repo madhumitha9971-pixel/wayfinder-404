@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState, FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import {
+  Activity,
   ArrowLeft,
   ArrowRight,
   Check,
@@ -181,22 +182,17 @@ function getTier(c: Candidate, parent: string) {
 }
 
 export default function SignalWorldLab({
-  initialTarget,
+  initialTarget: _initialTarget,
 }: {
-  initialTarget: string;
+  initialTarget?: string;
   forced404?: boolean;
 }) {
   const router = useRouter();
+  void _initialTarget;
 
-  // Always default to Scenario 1 (89% Archive & Intent Recovery) on initial load
-  const startUrl = useMemo(() => {
-    const clean = (initialTarget || "").split("?")[0].replace(/\/+$/, "");
-    if (clean === "/archive/missing-resource") return "/archive/missing-resource";
-    return HERO_DEMO;
-  }, [initialTarget]);
-
-  const [inputUrl, setInputUrl] = useState(startUrl);
-  const [activeTarget, setActiveTarget] = useState(startUrl);
+  // Always default to Scenario 1 (89% Intent & Archive Recovery) so visitors lead with the verified win
+  const [inputUrl, setInputUrl] = useState(HERO_DEMO);
+  const [activeTarget, setActiveTarget] = useState(HERO_DEMO);
   const [scanning, setScanning] = useState(true);
   const [probe, setProbe] = useState<ProbeData | null>(null);
   const [selectedNode, setSelectedNode] = useState<NodeKey>("candidate");
@@ -211,13 +207,17 @@ export default function SignalWorldLab({
   const [status, setStatus] = useState<
     "pending" | "simulating" | "verified" | "rejected"
   >("pending");
+
+  // 6 Atomic Safety Checks (Loop check and Policy gate cleanly separated)
   const [checks, setChecks] = useState<SimCheck[]>([
     { label: "Destination Health (200)", status: "pending" },
     { label: "Soft-404 Content Guard", status: "pending" },
     { label: "Destination Latency (< 500 ms)", status: "pending" },
-    { label: "Redirect Loop & Policy", status: "pending" },
+    { label: "Redirect Loop Check", status: "pending" },
+    { label: "Confidence Policy Gate (>= 70%)", status: "pending" },
     { label: "End-to-End Repaired Link", status: "pending" },
   ]);
+
   const [proof, setProof] = useState<{
     orig: number;
     code: number;
@@ -306,7 +306,6 @@ export default function SignalWorldLab({
       forceOverride: boolean
     ) => {
       const canPass = candTier.safe || forceOverride;
-      // Normalize destination latency cleanly under the 500 ms threshold
       const destLatencyMs =
         rawLatency > 0 && rawLatency < MAX_DEST_LATENCY_MS
           ? Math.round(rawLatency)
@@ -321,10 +320,11 @@ export default function SignalWorldLab({
         { label: "Destination Health (200)", status: "running" },
         { label: "Soft-404 Content Guard", status: "pending" },
         { label: "Destination Latency (< 500 ms)", status: "pending" },
-        { label: "Redirect Loop & Policy", status: "pending" },
+        { label: "Redirect Loop Check", status: "pending" },
+        { label: "Confidence Policy Gate (>= 70%)", status: "pending" },
         { label: "End-to-End Repaired Link", status: "pending" },
       ]);
-      await sleep(140);
+      await sleep(110);
 
       setChecks([
         {
@@ -334,10 +334,11 @@ export default function SignalWorldLab({
         },
         { label: "Soft-404 Content Guard", status: "running" },
         { label: "Destination Latency (< 500 ms)", status: "pending" },
-        { label: "Redirect Loop & Policy", status: "pending" },
+        { label: "Redirect Loop Check", status: "pending" },
+        { label: "Confidence Policy Gate (>= 70%)", status: "pending" },
         { label: "End-to-End Repaired Link", status: "pending" },
       ]);
-      await sleep(120);
+      await sleep(100);
 
       setChecks([
         {
@@ -351,13 +352,37 @@ export default function SignalWorldLab({
           timing: "Clean 200",
         },
         { label: "Destination Latency (< 500 ms)", status: "running" },
-        { label: "Redirect Loop & Policy", status: "pending" },
+        { label: "Redirect Loop Check", status: "pending" },
+        { label: "Confidence Policy Gate (>= 70%)", status: "pending" },
         { label: "End-to-End Repaired Link", status: "pending" },
       ]);
-      await sleep(120);
+      await sleep(100);
 
       const latencyPass = destLatencyMs < MAX_DEST_LATENCY_MS;
 
+      setChecks([
+        {
+          label: "Destination Health (200)",
+          status: "pass",
+          timing: `${probeStepMs} ms`,
+        },
+        {
+          label: "Soft-404 Content Guard",
+          status: "pass",
+          timing: "Clean 200",
+        },
+        {
+          label: "Destination Latency (< 500 ms)",
+          status: latencyPass ? "pass" : "fail",
+          timing: `${destLatencyMs} ms`,
+        },
+        { label: "Redirect Loop Check", status: "running" },
+        { label: "Confidence Policy Gate (>= 70%)", status: "pending" },
+        { label: "End-to-End Repaired Link", status: "pending" },
+      ]);
+      await sleep(100);
+
+      // Loop check runs independently and passes (0 loops) even if confidence < 70%
       if (!canPass || !latencyPass) {
         setChecks([
           {
@@ -376,9 +401,14 @@ export default function SignalWorldLab({
             timing: `${destLatencyMs} ms`,
           },
           {
-            label: "Redirect Loop & Policy",
+            label: "Redirect Loop Check",
+            status: "pass",
+            timing: `0 loops (${loopMs} ms)`,
+          },
+          {
+            label: "Confidence Policy Gate (>= 70%)",
             status: "fail",
-            timing: `< ${SAFE_THRESHOLD}%`,
+            timing: `${cand.recoveryConfidence}% < ${SAFE_THRESHOLD}%`,
           },
           {
             label: "End-to-End Repaired Link",
@@ -407,35 +437,19 @@ export default function SignalWorldLab({
           status: "pass",
           timing: `${destLatencyMs} ms`,
         },
-        { label: "Redirect Loop & Policy", status: "running" },
-        { label: "End-to-End Repaired Link", status: "pending" },
-      ]);
-      await sleep(120);
-
-      setChecks([
         {
-          label: "Destination Health (200)",
+          label: "Redirect Loop Check",
           status: "pass",
-          timing: `${probeStepMs} ms`,
+          timing: `0 loops (${loopMs} ms)`,
         },
         {
-          label: "Soft-404 Content Guard",
+          label: "Confidence Policy Gate (>= 70%)",
           status: "pass",
-          timing: "Clean 200",
-        },
-        {
-          label: "Destination Latency (< 500 ms)",
-          status: "pass",
-          timing: `${destLatencyMs} ms`,
-        },
-        {
-          label: "Redirect Loop & Policy",
-          status: "pass",
-          timing: `${loopMs} ms`,
+          timing: `${cand.recoveryConfidence}% >= ${SAFE_THRESHOLD}%`,
         },
         { label: "End-to-End Repaired Link", status: "running" },
       ]);
-      await sleep(140);
+      await sleep(120);
 
       let appliedCode: number = candTier.code;
       if (isInternalRoute && cand.path.startsWith("/")) {
@@ -471,9 +485,14 @@ export default function SignalWorldLab({
           timing: `${destLatencyMs} ms`,
         },
         {
-          label: "Redirect Loop & Policy",
+          label: "Redirect Loop Check",
           status: "pass",
-          timing: `${loopMs} ms`,
+          timing: `0 loops (${loopMs} ms)`,
+        },
+        {
+          label: "Confidence Policy Gate (>= 70%)",
+          status: "pass",
+          timing: `${cand.recoveryConfidence}% >= ${SAFE_THRESHOLD}%`,
         },
         {
           label: "End-to-End Repaired Link",
@@ -669,10 +688,8 @@ export default function SignalWorldLab({
   );
 
   useEffect(() => {
-    setInputUrl(startUrl);
-    setActiveTarget(startUrl);
-    runScan(startUrl);
-  }, [startUrl, runScan]);
+    runScan(HERO_DEMO);
+  }, [runScan]);
 
   const isHealthy =
     (status === "verified" && canaryState === "healthy") ||
@@ -736,7 +753,7 @@ export default function SignalWorldLab({
             : `Recommended Policy: ${tier.policy}`,
         evidenceDetail:
           canaryState === "rolled-back"
-            ? "Simulated bounce spike detected on 10% canary slice; redirect automatically reverted to HTTP 410."
+            ? "Simulated bounce spike detected on 5% canary slice; redirect automatically reverted to HTTP 410."
             : status === "verified"
             ? "Live verification confirmed HTTP 200 OK under 500 ms with zero redirect loops."
             : `${activeCand.recoveryConfidence}% is below the ${SAFE_THRESHOLD}% safe threshold; serving HTTP 410 prevents soft-404 penalties.`,
@@ -883,7 +900,7 @@ export default function SignalWorldLab({
             </span>
             <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-300">
               <Radio className="h-3.5 w-3.5 animate-pulse" />
-              Canary Guard Active
+              Shadow Mode Armed
             </span>
           </div>
 
@@ -920,7 +937,7 @@ export default function SignalWorldLab({
               </h1>
               <p className="mt-1.5 text-sm text-slate-300 sm:text-base">
                 Recovers dead links by meaning, tests them safely via{" "}
-                <span className="text-cyan-300">Shadow Canary</span> with
+                <span className="text-cyan-300">Shadow Mode</span> with
                 auto-rollback, and enforces a{" "}
                 <code className="text-emerald-300">70%</code> confidence gate.
               </p>
@@ -1357,7 +1374,7 @@ export default function SignalWorldLab({
               })}
             </section>
 
-            {/* 03 — Live Safety Checks, Shadow Canary Mode & Verified Proof Card */}
+            {/* 03 — Live Safety Checks, Shadow Mode & Verified Proof Card */}
             <section className="space-y-4 rounded-2xl border border-slate-800 bg-[#111622] p-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-base font-semibold text-white sm:text-lg">
@@ -1407,7 +1424,7 @@ export default function SignalWorldLab({
                 </div>
               )}
 
-              {/* 5 Live Safety Checks */}
+              {/* 6 Atomic Safety Checks */}
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {checks.map((chk) => (
                   <div
@@ -1451,7 +1468,61 @@ export default function SignalWorldLab({
                 ))}
               </div>
 
-              {/* Final Verified Proof Card + Shadow Canary Auto-Rollback */}
+              {/* Prominent Shadow Mode Panel (Canary Redirect + Auto-Rollback) */}
+              <div
+                className={`rounded-xl border p-4 transition ${
+                  locked
+                    ? "border-slate-700/80 bg-[#161D2C]"
+                    : canaryState === "healthy"
+                    ? "border-cyan-500/40 bg-cyan-950/20"
+                    : "border-amber-500/50 bg-amber-950/20"
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Activity
+                      className={`h-4 w-4 ${
+                        locked
+                          ? "text-slate-400"
+                          : canaryState === "healthy"
+                          ? "text-cyan-400"
+                          : "text-amber-400"
+                      }`}
+                    />
+                    <span className="font-mono text-xs font-bold uppercase tracking-wider text-white">
+                      Shadow Mode · Canary Guard
+                    </span>
+                  </div>
+
+                  {!locked && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next =
+                          canaryState === "healthy" ? "rolled-back" : "healthy";
+                        setCanaryState(next);
+                        setSelectedNode("redirect");
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-400/40 bg-[#0B0E14] px-3 py-1 font-mono text-xs font-medium text-cyan-300 hover:bg-cyan-500/15"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      {canaryState === "healthy"
+                        ? "Test Auto-Rollback"
+                        : "Restore 5% Canary"}
+                    </button>
+                  )}
+                </div>
+
+                <p className="mt-2 font-mono text-xs text-slate-200 sm:text-sm">
+                  {locked
+                    ? "Shadow Mode: Standby · 0% traffic routed (blocked below 70% gate)"
+                    : canaryState === "healthy"
+                    ? "Shadow Mode: 5% traffic · 0 bounces · rollback armed"
+                    : "Shadow Mode: Bounce spike detected -> auto-rolled back to HTTP 410"}
+                </p>
+              </div>
+
+              {/* Final Verified Proof Card */}
               {proof && (
                 <div className="space-y-3 rounded-xl border border-emerald-400/50 bg-emerald-500/10 p-4 text-sm shadow-sm shadow-emerald-500/10">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1510,39 +1581,6 @@ export default function SignalWorldLab({
                         ? "↺ Auto-Rolled Back"
                         : "✓ Verified"}
                     </span>
-                  </div>
-
-                  {/* Shadow Canary Mode Control */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-700/80 bg-[#0B0E14]/90 px-3 py-2 text-xs">
-                    <div className="flex items-center gap-2">
-                      <ShieldCheck
-                        className={`h-4 w-4 ${
-                          canaryState === "healthy"
-                            ? "text-cyan-400"
-                            : "text-amber-400"
-                        }`}
-                      />
-                      <span className="text-slate-300">
-                        {canaryState === "healthy"
-                          ? "Shadow Canary (10% traffic): 0.4% bounce · Auto-rollback armed"
-                          : "Canary tripped on simulated bounce spike — reverted to HTTP 410"}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next =
-                          canaryState === "healthy" ? "rolled-back" : "healthy";
-                        setCanaryState(next);
-                        setSelectedNode("redirect");
-                      }}
-                      className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-[#161D2C] px-2.5 py-1 font-mono text-xs text-cyan-300 hover:border-cyan-400"
-                    >
-                      <RotateCcw className="h-3 w-3" />
-                      {canaryState === "healthy"
-                        ? "Test Auto-Rollback"
-                        : "Restore Canary"}
-                    </button>
                   </div>
 
                   <div className="flex flex-col gap-2 sm:flex-row">
@@ -1643,7 +1681,6 @@ export default function SignalWorldLab({
                 </div>
               </div>
 
-              {/* Format Switcher */}
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap gap-1.5 font-mono text-xs">
                   {(
